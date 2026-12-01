@@ -1,0 +1,171 @@
+diff --git a/docs/guide.md b/docs/guide.md
+index 0b2fb99..0acc02a 100644
+--- a/docs/guide.md
++++ b/docs/guide.md
+@@ -214,6 +214,10 @@ several values need are captured once. One value gives one tensor and several a
+ list; a tuple, list or dict of values comes back as the same structure, a
+ generation as its token ids, and anything that is not lazy as it is.
+ 
++`witt.plan` takes what `witt.compute` takes and returns the plan it would run,
++running nothing: `print(witt.plan({"base": base, "sweep": [m1, m2]}).describe())`
++shows the stages, which states go to the torch backend, and what each captures.
++
+ ## 3. Edits
+ 
+ An in-place operation on an activation records an edit of its prompt. It
+@@ -665,6 +669,6 @@ The rest is `torch`. These are all the names to know.
+ | generations | `g.text`, `g.tokens`, `g.token_ids`, `g[tokens][layers].module`, `g.logprob()` |
+ | edits | PyTorch's in-place operations, and `project_out_`, `clamp_along_`, `add_normed_`, `add_lowrank_`, `set_features_`, `scale_features_`, `route_`, `block_` |
+ | reductions | PyTorch's (§7), and `x.lens()`, `logits.next_logprob()`, `witt.SAE` |
+-| computing | looking at a value; `witt.compute(*values)` for one plan; `witt.monitor(g, when=..., **values)` |
++| computing | looking at a value; `witt.compute(*values)` for one plan (`witt.plan`: a dry run); `witt.monitor(g, when=..., **values)` |
+ | gradients | `torch.autograd.grad`, `.backward()`, `.retain_grad()` / `.grad`, `torch.no_grad()` |
+ | errors | `witt.WittError`: `SiteError`, `CompileError`, `WireError`, `BackendError` |
+diff --git a/witt/__init__.py b/witt/__init__.py
+index ccf71f3..3d99ca4 100644
+--- a/witt/__init__.py
++++ b/witt/__init__.py
+@@ -17,7 +17,7 @@ plugin from this package in every process.
+ """
+ from .core.sites import MODULES
+ from .errors import BackendError, CompileError, EditError, SiteError, WireError, WittError
+-from .frontend.model import Model, chat, compute, current, prompt, prompts, token
++from .frontend.model import Model, chat, compute, current, plan, prompt, prompts, token
+ from .frontend.monitor import Event, Monitor, monitor
+ from .frontend.roots import ALL, GEN, Generation, Prompt, Span
+ from .frontend.ref import ActivationRef
+@@ -28,7 +28,7 @@ from .sae import SAE
+ _register_einops()
+ 
+ __all__ = [
+-    "load", "Model", "prompt", "prompts", "chat", "token", "current", "ActivationRef", "Prompt", "Generation", "compute", "monitor", "Monitor", "Event",
++    "load", "Model", "prompt", "prompts", "chat", "token", "current", "ActivationRef", "Prompt", "Generation", "compute", "plan", "monitor", "Monitor", "Event",
+     "GEN", "ALL", "Span", "SAE", "MODULES",
+     "WittError", "SiteError", "EditError", "CompileError", "WireError", "BackendError",
+ ]
+diff --git a/witt/execute.py b/witt/execute.py
+index 9159e31..2df05eb 100644
+--- a/witt/execute.py
++++ b/witt/execute.py
+@@ -158,6 +158,13 @@ class Executor:
+             if paused:
+                 gc.enable()
+ 
++    def plan(self, prompts: Dict[str, Prompt], wants: Sequence[Value] = (),
++             runs: Sequence[Run] = (), known_runs: Sequence[Run] = (),
++             differentiable: bool = True) -> Plan:
++        """The plan ``evaluate`` runs for these inputs, validated; nothing runs
++        and nothing kept changes (a dry run)."""
++        return plan(prompts, wants, runs, self.spec, known_runs, differentiable)
++
+     def adopt(self, pid: str, p: Prompt) -> None:
+         """Track a prompt from its making (``Filing.adopt``)."""
+         self.filing.adopt(pid, p)
+@@ -172,7 +179,7 @@ class Executor:
+         for pid, p in prompts.items():
+             store.adopt(pid, p)
+         t0 = time.perf_counter()
+-        p = plan(prompts, wants, runs, self.spec, known_runs, differentiable)
++        p = self.plan(prompts, wants, runs, known_runs, differentiable)
+         out = Outcome(values=[], outputs={}, plan=p, _prompts=prompts, _spec=self.spec)
+         out.timings["plan"] = time.perf_counter() - t0
+         grads: Dict[StateKey, Dict[CaptureKey, Capture]] = {}  # differentiable results
+diff --git a/witt/frontend/model.py b/witt/frontend/model.py
+index 1fef40e..29fdbcd 100644
+--- a/witt/frontend/model.py
++++ b/witt/frontend/model.py
+@@ -30,6 +30,7 @@ from .ref import ActivationRef
+ 
+ if TYPE_CHECKING:
+     from ..backends.base import Backend
++    from ..compile import Plan
+     from .chat import Chat
+     from .group import PromptGroup
+     from .roots import Prompt
+@@ -202,9 +203,7 @@ class Model:
+         again reads them there."""
+         tree = values[0] if len(values) == 1 else list(values)
+         leaves = _leaves(tree)
+-        _refuse_unreadable(leaves)
+-        lazies = list({id(v): v for v in leaves if type(v) is ActivationRef and v._value is None}.values())
+-        gens = [v for v in leaves if _is_generation(v)]
++        lazies, gens = _to_run(leaves)
+         got, sampled = {}, {}
+         if lazies or gens:
+             out = self._evaluate([t._node for t in lazies], [g.run for g in gens])
+@@ -216,13 +215,27 @@ class Model:
+                   else sampled[id(v)] if _is_generation(v) else v for v in leaves]
+         return _rebuild(tree, iter(result))
+ 
++    def plan(self, *values) -> "Plan":
++        """What ``compute(*values)`` would run, without running it: the same values
++        (structures and generations too), planned and validated as ``compute``
++        plans them; ``describe()`` prints it. Nothing runs and nothing is kept.
++        Planning reads only the prompts, so it takes no lock."""
++        lazies, gens = _to_run(_leaves(list(values)))
++        return self.executor.plan(*self._inputs([t._node for t in lazies], [g.run for g in gens]),
++                                  differentiable=torch.is_grad_enabled())
++
++    def _inputs(self, wants=(), runs=()):
++        """A plan's inputs, in the executor's order: the live prompts, the values
++        wanted, the generations to sample, and every named generation."""
++        return self._prompts, wants, runs, self._runs.values()
++
+     def _evaluate(self, wants=(), runs=(), live=None):
+         """One plan on the executor, one at a time."""
+         if getattr(DELIVERING, "active", False):
+             raise RuntimeError("a monitor callback cannot compute: the model is running its "
+                                "generation (iterate the monitor, or compute after run())")
+         with self._lock:
+-            out = self.executor.evaluate(self._prompts, wants, runs, self._runs.values(), live=live,
++            out = self.executor.evaluate(*self._inputs(wants, runs), live=live,
+                                          differentiable=torch.is_grad_enabled())
+         self.last = out                  # the plan and timings of the most recent compute
+         return out
+@@ -374,6 +387,15 @@ def _refuse_unreadable(leaves) -> None:
+             raise v._no_value()
+ 
+ 
++def _to_run(leaves) -> tuple:
++    """Of ``compute``'s leaves, what a plan is asked for: the refs not yet
++    computed (each once), and the generations to sample. A ref without a value
++    is refused, as reading it is."""
++    _refuse_unreadable(leaves)
++    return (list({id(v): v for v in leaves if type(v) is ActivationRef and v._value is None}.values()),
++            [v for v in leaves if _is_generation(v)])
++
++
+ def _rebuild(x, results):
+     """``x``'s structure with its leaves replaced, in order, from ``results``."""
+     if isinstance(x, dict):
+@@ -445,11 +467,27 @@ def compute(*values):
+     """Compute lazy values, all in one plan, as plain tensors. One value gives
+     one tensor, several a list; a tuple, list or dict comes back as the same
+     structure. A generation is sampled in the same plan and gives its token ids."""
++    model = _model_of(values)
++    if model is None:
++        return values[0] if len(values) == 1 else list(values)      # nothing lazy
++    return model.compute(*values)
++
++
++def _model_of(values):
++    """The model of the lazy values among ``values`` (None: nothing is lazy)."""
+     leaves = _leaves(list(values))
+     _refuse_unreadable(leaves)
+     models = {id(v._model): v._model for v in leaves if type(v) is ActivationRef or _is_generation(v)}
+     if len(models) > 1:
+         raise ValueError("values from two different models cannot be computed together")
+-    if not models:
+-        return values[0] if len(values) == 1 else list(values)      # nothing lazy
+-    return next(iter(models.values())).compute(*values)
++    return next(iter(models.values())) if models else None
++
++
++def plan(*values):
++    """What ``compute(*values)`` would run (a ``witt.compile.Plan``; ``describe()``
++    prints it), planned and validated the same way: a dry run, nothing runs."""
++    _refuse_unreadable(_leaves(list(values)))
++    model = _model_of(values)
++    if model is None:
++        raise TypeError("nothing to plan: none of the values is lazy")
++    return model.plan(*values)

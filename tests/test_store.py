@@ -1,0 +1,586 @@
+"""Where hidden states are kept (witt/store.py, docs/frontend-design-record.md §5a):
+one store, decoupled from the references; a read fills only the entries it
+refers to, and of those only the blank ones; an edit blanks only its rectangle
+(tokens >= T, layers >= L); prompts with the same tokens and the same edits
+find the same entries; a reference keeps no numbers."""
+import contextlib
+import gc
+import random
+
+import pytest
+import torch
+
+import witt
+from conftest import at
+from witt import ir
+from witt.compile import CaptureKey
+from witt.execute import Executor
+from witt.sheet import Filing, sheet_of
+from witt.store import Store, _lacks, Capture
+from witt.wire import Positions
+
+TEXT = "The Eiffel Tower is in the city of"
+
+
+@contextlib.contextmanager
+def watching(fm):
+    """What each run of the model is asked to return: a list of
+    ``{capture name: positions}``, one per state that runs."""
+    log, real = [], fm.executor._request
+
+    def spy(st, prompts, evaluate, live=frozenset()):
+        req = real(st, prompts, evaluate, live)
+        if req is not None:                              # None: its records decide all it is read at
+            log.append({r.name: str(r.positions) for r in req.program.reads})
+        return req
+
+    fm.executor._request = spy
+    try:
+        yield log
+    finally:
+        fm.executor._request = real
+
+
+def fresh(fm, ref) -> torch.Tensor:
+    """A reference's value from a run of its own: nothing kept is used."""
+    return Executor(fm.spec, fm.engine, fm.engine).evaluate(fm._prompts, [ref._node]).values[0]
+
+
+def own(fm, tag: str):
+    """A prompt no other test has made: nothing is kept for its tokens yet."""
+    return fm.prompt(f"{TEXT} ({tag})")
+
+
+# -- a read fills only the blank entries it refers to ---------------------------------------
+
+def test_an_overlapping_read_fills_only_the_blank_entries(fm):
+    p, store = own(fm, "overlap"), fm.executor.store
+    one = fm.d_model * torch.empty(0, dtype=fm.dtype).element_size()
+    gc.collect()
+    with watching(fm) as runs:
+        before = store.nbytes
+        a = p[:3][1].resid_post.cpu()
+        assert runs == [{"resid_post.1": "pos[0:3]"}] and store.nbytes - before == 3 * one
+        b = p[2:4][1].resid_post.cpu()                       # token 2 is kept, token 3 is blank
+        assert runs[1:] == [{"resid_post.1": "pos[3:4]"}] and store.nbytes - before == 4 * one
+        assert torch.equal(a[2], b[0])                       # one entry, read twice
+        p[[5, 1, 3]][1].resid_post.cpu()                     # of a list: only token 5 is blank
+        assert runs[2:] == [{"resid_post.1": "pos[5:6]"}]
+        c = p[[5, 1, 3]][1].resid_post.cpu()                 # in the order asked
+        assert len(runs) == 3 and torch.equal(c[1], a[1]) and torch.equal(c[2], b[1])
+        p[:6][1].resid_post.cpu()                            # tokens 0-3 and 5 are kept
+        assert runs[3:] == [{"resid_post.1": "pos[4:5]"}]
+        p[2][0:3].resid_post.cpu()                           # layer 1 of it is kept: 0 and 2 are not
+        assert runs[4:] == [{"resid_post.0": "pos[2:3]", "resid_post.2": "pos[2:3]"}]
+        assert store.nbytes - before == 8 * one              # exactly the entries referred to
+    assert torch.allclose(c, fresh(fm, p[[5, 1, 3]][1].resid_post), atol=1e-5)
+
+
+def test_part_of_an_entry_is_kept_as_that_part(fm):
+    """A read of a slice of a vector, or of a reduction made where the
+    activation lives, keeps that and not the whole entry."""
+    p, store = own(fm, "parts"), fm.executor.store
+    size = torch.empty(0, dtype=fm.dtype).element_size()
+    gc.collect()
+    before = store.nbytes
+    p[-1][2].resid_post[..., :8].cpu()
+    assert store.nbytes - before == 8 * size
+    ids = [3, 7, 11]
+    z = p[-1].logits[..., ids].cpu()
+    assert store.nbytes - before == (8 + len(ids)) * size    # three logits, not the vocabulary
+    with watching(fm) as runs:
+        assert torch.equal(p[-1].logits[..., ids].cpu(), z) and runs == []
+
+
+# -- an edit blanks only its rectangle -----------------------------------------------------------
+
+def test_an_edit_blanks_only_its_rectangle(fm):
+    p = own(fm, "rectangle")
+    L, T = at(fm.spec, 0.5), 3
+    n, layers = len(p), range(fm.n_layers)
+    whole = p[:][:].resid_post.cpu()                         # every token, every layer
+    p[T][L].resid_post += torch.ones(fm.d_model)
+    with watching(fm) as runs:
+        below = p[:][:L].resid_post.cpu()                    # lower layers: every token
+        before = p[:T][:].resid_post.cpu()                   # earlier tokens: every layer
+        assert runs == []
+        assert torch.equal(below, whole[:, :L]) and torch.equal(before, whole[:T])
+        inside = p[:][L:].resid_post.cpu()                   # reaches into the rectangle
+        assert runs == [{f"resid_post.{l}": f"pos[{T}:{n}]" for l in layers[L:]}]   # only its blanks
+    assert torch.equal(inside[:T], whole[:T, L:])            # the kept part of the read
+    assert not torch.allclose(inside[T:], whole[T:, L:])     # the edited part
+    assert torch.allclose(inside, fresh(fm, p[:][L:].resid_post), atol=1e-5)
+
+
+def test_the_corner_of_an_edit_is_the_tensor_it_edits(fm):
+    """``resid_pre[l]`` is ``resid_post[l-1]``: an edit of it reaches layer l-1."""
+    p, L = own(fm, "alias"), at(fm.spec, 0.5)
+    p[:][:].resid_post.cpu()
+    p[2][L].resid_pre += torch.ones(fm.d_model)
+    with watching(fm) as runs:
+        p[:][L - 2].resid_post.cpu()
+        assert runs == []
+        got = p[:][L - 1].resid_post.cpu()                   # the edited tensor itself
+        assert runs == [{f"resid_post.{L - 1}": f"pos[2:{len(p)}]"}]
+    assert torch.allclose(got, fresh(fm, p[:][L - 1].resid_post), atol=1e-5)
+
+
+def test_a_reference_made_before_an_edit_keeps_what_it_showed(fm):
+    p, L = own(fm, "snapshot"), at(fm.spec, 0.5)
+    h = p[-1][L + 1].resid_post
+    was = h.cpu()
+    p[-1][L].resid_post += 3 * torch.ones(fm.d_model)
+    with watching(fm) as runs:
+        assert torch.equal(h.cpu(), was) and runs == []      # as of the edits it saw: still kept
+        now = p[-1][L + 1].resid_post.cpu()                  # made after: inside the rectangle
+        assert len(runs) == 1 and not torch.allclose(now, was)
+        assert torch.equal(h.cpu(), was) and len(runs) == 1  # both are kept, side by side
+
+
+def test_edits_of_generated_tokens_leave_the_prompt_filled(fm):
+    p, L = own(fm, "generated"), at(fm.spec, 0.5)
+    whole = p[:][L:].resid_post.cpu()
+    p[witt.GEN][L].resid_post += torch.ones(fm.d_model)      # steers what a generation produces
+    with watching(fm) as runs:
+        assert torch.equal(p[:][L:].resid_post.cpu(), whole) and runs == []
+
+
+# -- the same tokens and the same edits: the same entries -------------------------------------
+
+def test_a_clone_starts_with_what_is_kept(fm):
+    p, L = own(fm, "clone"), at(fm.spec, 0.5)
+    p[2][L].resid_post *= 2.0
+    kept = p[:][L:].resid_post.cpu()
+    q = p.clone()
+    with watching(fm) as runs:
+        assert torch.equal(q[:][L:].resid_post.cpu(), kept) and runs == []
+        q[4][L].resid_post += torch.ones(fm.d_model)         # q alone has this edit
+        mine = q[:][L:].resid_post.cpu()
+        assert runs == [{f"resid_post.{l}": f"pos[4:{len(p)}]" for l in range(L, fm.n_layers)}]
+        assert torch.equal(p[:][L:].resid_post.cpu(), kept) and len(runs) == 1   # p is as it was
+    assert torch.equal(mine[:4], kept[:4]) and not torch.allclose(mine[4:], kept[4:])
+    assert torch.allclose(mine, fresh(fm, q[:][L:].resid_post), atol=1e-5)
+
+
+def test_a_clone_has_its_own_index_and_shares_the_vectors(fm):
+    """Cloning copies the index and no vector; from then on each prompt adds
+    to its own, and a vector goes with the last index that points at it."""
+    store, L = fm.executor.store, at(fm.spec, 0.5)
+    one = fm.d_model * torch.empty(0, dtype=fm.dtype).element_size()
+    gc.collect()
+    start = store.nbytes
+    p = own(fm, "clone index")
+    kept = p[:3][L].resid_post.cpu()
+    base, versions = store.nbytes, len(store)
+    q = p.clone()
+    assert store.nbytes == base and len(store) == versions + 1       # one more line, the same vectors
+    with watching(fm) as runs:
+        assert torch.equal(q[:3][L].resid_post.cpu(), kept) and runs == []
+        q[3:5][L].resid_post.cpu()                           # q adds two tokens: to its own index
+        assert runs == [{f"resid_post.{L}": "pos[3:5]"}]
+        assert store.nbytes == base + 5 * one                # q's five are its own now; p's three are as they were
+        p[3:5][L].resid_post.cpu()                           # p does not have them
+        assert runs[1:] == [{f"resid_post.{L}": "pos[3:5]"}]
+        assert store.nbytes == start + 10 * one              # five each: the three they shared are gone
+    del p
+    gc.collect()                                             # q keeps its parent alive (its edits may read it)
+    assert torch.equal(q[:3][L].resid_post.cpu(), kept)
+    del q
+    gc.collect()
+    assert store.nbytes == start
+
+
+def test_a_prompt_and_its_clone_keep_their_own_time(fm):
+    """After cloning, the next edit of each is its own time 1 + the shared
+    ones: the same number, in tables of their own."""
+    L, d = at(fm.spec, 0.5), fm.d_model
+    p = own(fm, "clone time")
+    p[1][L].resid_post += torch.ones(d)                      # time 1, both will have it
+    shared = p[:][L].resid_post.cpu()
+    q = p.clone()
+    p[2][L].resid_post += torch.ones(d)                      # time 2 of p
+    q[2][L].resid_post -= torch.ones(d)                      # time 2 of q: another edit
+    with watching(fm) as runs:
+        a, b = p[:][L].resid_post.cpu(), q[:][L].resid_post.cpu()
+        assert [list(r.values()) for r in runs] == [[f"pos[2:{len(p)}]"]] * 2    # tokens 0-1: time 1, kept
+    assert torch.equal(a[:2], shared[:2]) and torch.equal(b[:2], shared[:2])
+    assert not torch.allclose(a[2:], b[2:])
+    assert torch.allclose(a, fresh(fm, p[:][L].resid_post), atol=1e-5)
+    assert torch.allclose(b, fresh(fm, q[:][L].resid_post), atol=1e-5)
+
+
+def test_what_is_kept_goes_with_its_prompt(fm):
+    """A prompt's tables are its own: the same text made into a prompt again
+    is another prompt, with nothing kept."""
+    store, L = fm.executor.store, at(fm.spec, 0.5)
+    gc.collect()
+    start = store.nbytes
+    p = own(fm, "lifetime")
+    p[:][L].resid_post.cpu()
+    base = store.nbytes
+    assert base > start
+    q = p.clone()
+    q[0][L].resid_post += torch.ones(fm.d_model)
+    q[:][L].resid_post.cpu()                                 # q's edit reaches every token
+    assert store.nbytes == 2 * base - start
+    del q
+    gc.collect()
+    assert store.nbytes == base                              # q is gone: so is what was kept for it
+    twin = own(fm, "lifetime")                               # the same text: another prompt
+    with watching(fm) as runs:
+        twin[:][L].resid_post.cpu()
+        assert len(runs) == 1 and store.nbytes == 2 * base - start
+    del p, twin
+    gc.collect()
+    assert store.nbytes == start
+
+
+# -- a reference keeps no numbers ---------------------------------------------------------------
+
+def test_a_reference_holds_no_numbers(fm):
+    p, L = own(fm, "no numbers"), at(fm.spec, 0.5)
+    h = p[:][L].resid_post
+    a, b = h.cpu(), h.cpu()
+    assert h._value is None                                  # read from the store each time
+    assert torch.equal(a, b) and a is not b                  # each a tensor of the caller's
+    a.zero_()
+    assert torch.equal(h.cpu(), b)                           # changing it changes nothing kept
+    view = h.detach()
+    view.cpu()
+    assert view._value is None                               # a view of an activation: the same
+    n = h.norm()
+    first = n.cpu()
+    assert n._value is not None and n.cpu() is first         # a computed value is its own tensor
+    with watching(fm) as runs:
+        print(h), float(h[0, 0]), h.tolist(), witt.compute(h, h[1])
+        assert runs == []
+
+
+# -- the trace: the edits on the sheet, as written -----------------------------------------------
+
+def test_every_edited_unit_has_its_trace(fm):
+    """``p.edits`` is every record of the prompt; ``place.edits`` those that
+    wrote the place, as of the edits it saw. One record an edit, whatever it
+    covers; nothing a run does changes them."""
+    p, L, d = own(fm, "trace"), at(fm.spec, 0.5), fm.d_model
+    p[:][L].resid_post = torch.ones(d)                       # 1: every token
+    h = p[2][L].resid_post                                   # made after one record
+    p[2][L].resid_post = 2 * torch.ones(d)                   # 2: token 2
+    p[4:][L].resid_post += torch.ones(d)                     # 3: tokens 4 on
+    p[2][L + 1].resid_pre *= 2.0                             # 4: the same tensor as resid_post[L]
+    assert [(e.number, e.op) for e in p.edits] == [(1, "set"), (2, "set"), (3, "add"), (4, "scale")]
+    assert repr(p.edits[1]) == f"<edit 2: set {p.id}[2][{L}].resid_post>"
+    assert [e.number for e in p[2][L].resid_post.edits] == [1, 2, 4]
+    assert [e.number for e in p[5][L].resid_post.edits] == [1, 3]
+    assert [e.number for e in p[:][L].resid_post.edits] == [1, 2, 3, 4]      # of any of its units
+    assert [e.number for e in h.edits] == [1]                # as of the record it saw
+    assert p[2][L - 1].resid_post.edits == () and p[2][L].mlp_out.edits == ()
+    assert h.cpu()[0] == 1.0 and p[2][L].resid_post.cpu()[0] == 4.0          # (1 -> 2) x 2
+    q = p.clone()
+    q[0][0].embed += torch.ones(d)
+    assert len(q.edits) == 5 and len(p.edits) == 4           # a clone copies the records
+    assert not hasattr(p[2][L], "edits") and not hasattr(h.norm(), "edits")
+    assert len(p.generate(2).edits) == 4
+
+
+# -- generations ----------------------------------------------------------------------------------
+
+def test_a_generation_returns_only_its_blank_entries(fm):
+    p, L = own(fm, "generation"), at(fm.spec, 0.5)
+    g = p.generate(5)
+    ids = g.token_ids
+    P = len(p)
+    with watching(fm) as runs:
+        a = g[:2][L].resid_post.cpu()
+        assert runs == [{f"resid_post.{L}": f"pos[{P}:{P + 2}]"}]
+        b = g[1:4][L].resid_post.cpu()                       # replayed as a prefill of its tokens
+        assert runs[1:] == [{f"resid_post.{L}": f"pos[{P + 2}:{P + 4}]"}]
+        assert torch.equal(a[1], b[0]) and g.token_ids == ids    # sampled once
+
+
+def test_a_generation_shares_its_prompts_vectors_and_keeps_its_own(fm):
+    """A generation is an instance of its own: what it produced is filed under
+    its own sequence, and the prompt's tokens under the prompt's, once."""
+    p, L = own(fm, "generation shares"), at(fm.spec, 0.5)
+    store, one, P = fm.executor.store, fm.d_model * torch.empty(0, dtype=fm.dtype).element_size(), None
+    P = len(p)
+    whole = p[:][L].resid_post.cpu()
+    before = store.nbytes
+    g, h = p.generate(4), p.generate(4)
+    with watching(fm) as runs:
+        a, b = witt.compute(p[:][L].resid_post, g[:][L].resid_post)
+        assert runs == [{f"resid_post.{L}": f"pos[{P}:{P + 3}]"}]        # the prompt's are kept already
+        assert torch.equal(a, whole) and store.nbytes - before == 3 * one
+        c = h[:][L].resid_post.cpu()                         # another generation: its own vectors
+        assert store.nbytes - before == 6 * one and c.shape == b.shape
+    q = own(fm, "generation first")
+    k = q.generate(4)
+    witt.compute(q[:][L].resid_post, k[:][L].resid_post)     # the prompt's, computed by the generation
+    with watching(fm) as runs:
+        q[:][L].resid_post.cpu()
+        assert runs == []                                    # ... are the prompt's own
+
+
+# -- the store, alone ------------------------------------------------------------------------------
+
+def _prompt(n=8):
+    return ir.Prompt("p", list(range(100, 100 + n)))
+
+
+def test_where_a_unit_is_filed(fm):
+    """The last edit whose rectangle contains (token, layer), from the corners alone."""
+    p, spec = _prompt(), fm.spec
+    sheet, prompts = sheet_of(p), {"p": p}
+    v = torch.zeros(fm.d_model)
+    p.patch(2, 3, "resid_post", "add", v)                    # A: corner (2, 3)
+    p.patch(slice(4, 6), 1, "resid_post", "add", v)          # B: corner (4, 1)
+    p.patch(-1, slice(2, 5), "mlp_out", "add", v)            # C: corner (7, 2)
+    A, B, C = 1, 2, 3                                        # the time of an edit: its place in the order
+
+    def filed(version, layer):
+        return sheet.filed(version, layer, prompts, spec)
+
+    assert [sheet.corner(i, prompts, spec) for i in range(3)] == [(2, 3), (4, 1), (7, 2)]
+    assert filed(0, 5) == ((0, 0),)
+    assert filed(1, 2) == ((0, 0),)                          # below A
+    assert filed(1, 3) == ((0, 0), (2, A))
+    assert filed(2, 5) == ((0, 0), (2, A), (4, B))           # B is newer
+    assert filed(2, 2) == ((0, 0), (4, B))
+    assert filed(3, 4) == ((0, 0), (2, A), (4, B), (7, C))
+    assert filed(3, 1) == ((0, 0), (4, B))                   # C starts at layer 2
+    p.patch(0, 0, "embed", "add", v)                         # D: everything
+    assert filed(4, 0) == ((0, 4),)
+    assert filed(3, 4) == ((0, 0), (2, A), (4, B), (7, C))   # as of three edits
+    p.patch(slice(8, 8), 0, "embed", "add", v)               # an edit of no token reaches nothing
+    assert filed(5, 3) == filed(4, 3)
+    p.patch(3, 4, "resid_pre", "add", v)                     # resid_pre[4] is resid_post[3]
+    assert sheet.corner(5, prompts, spec) == (3, 3)
+
+
+def test_the_trace_of_a_unit(fm):
+    """The records whose region contains the unit, in the order written."""
+    p, spec = _prompt(), fm.spec
+    sheet, prompts = sheet_of(p), {"p": p}
+    v = torch.zeros(fm.d_model)
+    p.patch(slice(0, 8), 3, "resid_post", "set", v)          # 1: every token of layer 3
+    p.patch(2, 3, "resid_post", "set", v)                    # 2: token 2
+    p.patch(slice(4, None), 3, "resid_post", "add", v)       # 3: tokens 4 on
+    p.patch(2, 3, "mlp_out", "add", v)                       # 4: another module
+    p.patch(2, 4, "resid_pre", "scale")                      # 5: resid_pre[4] is resid_post[3]
+
+    def trace(tokens, layer=3, module="resid_post", version=5):
+        return [i + 1 for i in sheet.trace(version, tokens, layer, module, prompts, spec)]
+
+    assert trace(Positions.list([2])) == [1, 2, 5]
+    assert trace(Positions.list([3])) == [1]
+    assert trace(Positions.list([6])) == [1, 3]
+    assert trace(Positions.range(0, 8)) == [1, 2, 3, 5]      # of several units: any of them
+    assert trace(Positions.list([2]), version=2) == [1, 2]   # as of two records
+    assert trace(Positions.list([2]), module="mlp_out") == [4]
+    assert trace(Positions.list([2]), layer=4, module="resid_pre") == [1, 2, 5]   # the same tensor
+    assert trace(Positions.list([2]), layer=2) == []
+    assert [repr(r) for r in sheet.describe([1, 4])] == [
+        "<edit 2: set p[2][3].resid_post>", "<edit 5: scale p[2][4].resid_pre>"]
+    assert len(sheet.records) == 5                           # as written, whatever a run makes of them
+
+
+def test_blank_fill_and_read_across_edits(fm):
+    p, d = _prompt(), fm.d_model
+    store = Filing(Store(fm.spec), fm.spec)                  # the index worked out, then the store
+    p.patch(3, 2, "resid_post", "add", torch.zeros(d))
+    prompts, key, ck = {"p": p}, ("p", 1, None), CaptureKey(4, "resid_post", None, None, False)
+    store.adopt("p", p)
+    rows = torch.arange(8.0)[:, None] * torch.ones(1, d)
+    assert store.blank(prompts, p, key, ck, Positions.range(0, 8)) == Positions.range(0, 8)
+    store.fill(prompts, p, key, ck, torch.arange(1, 6), rows[1:6])   # straddles the edit's first token
+    assert len(store.store) == 2 and store.store.nbytes == 5 * d * 4
+    assert store.blank(prompts, p, key, ck, Positions.range(1, 6)) is None
+    assert store.blank(prompts, p, key, ck, Positions.range(0, 8)) == Positions.list([0, 6, 7])
+    assert store.blank(prompts, p, key, ck, Positions.list([5, 0, 2])) == Positions.range(0, 1)
+    got = store.read(prompts, p, key, ck, Positions.list([5, 1, 3, 2]), "x")
+    assert got[:, 0].tolist() == [5.0, 1.0, 3.0, 2.0]        # across both, in the order asked
+    assert store.read(prompts, p, key, ck, Positions.range(2, 5), "x")[:, 0].tolist() == [2.0, 3.0, 4.0]
+    # As of no edit, tokens 1-2 are the same entries; tokens 3-5 were never kept.
+    assert store.blank(prompts, p, ("p", 0, None), ck, Positions.range(1, 6)) == Positions.range(3, 6)
+    with pytest.raises(witt.WittError, match="not computed"):
+        store.read(prompts, p, ("p", 0, None), ck, Positions.range(1, 6), "x")
+    store.fill(prompts, p, key, ck, torch.tensor([2, 6]), -rows[[2, 6]])    # token 2 again: kept as it was
+    assert store.read(prompts, p, key, ck, Positions.list([2, 6]), "x")[:, 0].tolist() == [2.0, -6.0]
+    store.forget("p")
+    assert len(store.store) == 0 and store.store.nbytes == 0
+
+
+def test_the_store_is_given_an_index_and_knows_nothing_else(fm):
+    """A label is two numbers; the store does not ask what they are of."""
+    store, d = Store(fm.spec), 4
+    ck = CaptureKey(2, "resid_post", None, None, False)
+    rows = torch.arange(6.0)[:, None] * torch.ones(1, d)
+    assert store.blank((7, 0), ck, Positions.range(0, 3)) == Positions.range(0, 3)
+    store.fill((7, 0), ck, torch.arange(0, 3), rows[:3])
+    store.fill((7, 2), ck, torch.arange(3, 6), rows[3:])     # the same number, a later time
+    store.fill((8, 2), ck, torch.arange(0, 1), rows[:1])     # another number: its own time 2
+    assert store.blank((7, 0), ck, Positions.range(1, 5)) == Positions.range(3, 5)
+    assert store.read((7, 2), ck, Positions.list([5, 3]), "x")[:, 0].tolist() == [5.0, 3.0]
+    assert store.blank((8, 2), ck, Positions.range(0, 6)) == Positions.range(1, 6)
+    assert len(store) == 3
+    store.drop(8)
+    assert len(store) == 2 and store.blank((7, 0), ck, Positions.range(0, 3)) is None
+    store.drop(7)
+    assert len(store) == 0 and store.nbytes == 0
+
+
+def test_a_copied_index_shares_its_vectors_until_it_is_added_to(fm):
+    store, d = Store(fm.spec), 4
+    ck = CaptureKey(2, "resid_post", None, None, False)
+    rows = torch.arange(8.0)[:, None] * torch.ones(1, d)
+    store.fill((1, 0), ck, torch.arange(0, 3), rows[:3])
+    store.fill((1, 1), ck, torch.arange(3, 5), rows[3:5])
+    store.fill((1, 2), ck, torch.arange(5, 6), rows[5:6])
+    size = store.nbytes
+    store.copy(1, 2, upto=1)                                 # the index of times 0 and 1: no vector
+    assert store.nbytes == size and len(store) == 5
+    assert store.blank((2, 2), ck, Positions.range(5, 6)) == Positions.range(5, 6)     # time 2 was not taken over
+    mine, theirs = store._blocks[(2, ck)].versions[0], store._blocks[(1, ck)].versions[0]
+    assert mine is not theirs and mine.rows is theirs.rows                  # lines of its own, the same tensor
+    store.fill((2, 0), ck, torch.tensor([6]), rows[6:7])     # 2 adds a token: its version becomes its own
+    assert store._blocks[(1, ck)].versions[0].positions.tolist() == [0, 1, 2]           # 1 is as it was
+    assert store.read((2, 0), ck, Positions.list([6, 0]), "x")[:, 0].tolist() == [6.0, 0.0]
+    assert store.nbytes == size + 4 * d * 4                  # 2's version of time 0: four vectors of its own
+    store.drop(1)
+    assert store.nbytes == (4 + 2) * d * 4                   # time 1 is still pointed at by 2
+    assert store.read((2, 1), ck, Positions.range(3, 5), "x")[:, 0].tolist() == [3.0, 4.0]
+    store.drop(2)
+    assert store.nbytes == 0 and not store._held
+
+
+def test_a_table_is_sorted_by_token_then_by_time_newest_first(fm):
+    """One item for a sequence, layer and module; the versions of a token are
+    next to each other, the newest edit first."""
+    store, d = Store(fm.spec), 4
+    ck = CaptureKey(2, "resid_post", None, None, False)
+    rows = torch.arange(10.0)[:, None] * torch.ones(1, d)
+    store.fill((1, 0), ck, torch.tensor([0, 1, 2, 3, 7]), rows[[0, 1, 2, 3, 7]])
+    store.fill((1, 5), ck, torch.tensor([3, 4]), 10 + rows[[3, 4]])      # time 5
+    store.fill((1, 9), ck, torch.tensor([7]), 20 + rows[[7]])           # time 9
+    (key, table), = store._blocks.items()
+    assert key == (1, ck) and len(store) == 3
+    lines = table.lines()
+    assert lines == [(0, 0), (1, 0), (2, 0), (3, 5), (3, 0), (4, 5), (7, 9), (7, 0)]
+    assert [float(table.vector(*line)[0]) for line in lines] == [0.0, 1.0, 2.0, 13.0, 3.0, 14.0, 27.0, 7.0]
+    assert store.read((1, 0), ck, Positions.list([7, 3]), "x")[:, 0].tolist() == [7.0, 3.0]
+    assert store.read((1, 5), ck, Positions.range(3, 5), "x")[:, 0].tolist() == [13.0, 14.0]
+    assert store.blank((1, 9), ck, Positions.range(6, 9)) == Positions.list([6, 8])
+    store._remove((1, ck, 5))                                # one version goes; the others stay in place
+    assert table.lines() == [(0, 0), (1, 0), (2, 0), (3, 0), (7, 9), (7, 0)]
+    assert store.nbytes == 6 * d * 4 and store.blank((1, 5), ck, Positions.range(3, 5)) == Positions.range(3, 5)
+
+
+def test_part_of_a_vector_is_taken_from_the_whole_when_that_is_kept(fm):
+    store, d = Store(fm.spec), 8
+    whole, part = CaptureKey(2, "resid_post", None, None, False), CaptureKey(2, "resid_post", (2, 5), None, False)
+    rows = torch.arange(40.0).reshape(5, d)
+    store.fill((1, 0), whole, torch.arange(0, 3), rows[:3])
+    assert store.blank((1, 0), part, Positions.range(0, 5)) == Positions.range(3, 5)
+    assert torch.equal(store.read((1, 0), part, Positions.range(0, 3), "x"), rows[:3, 2:5])
+    store.fill((1, 0), part, torch.arange(3, 5), rows[3:, 2:5])          # the rest, as the part it is
+    assert store.blank((1, 0), part, Positions.range(0, 5)) is None
+    assert torch.equal(store.read((1, 0), part, Positions.list([4, 0, 3, 2]), "x"), rows[[4, 0, 3, 2], 2:5])
+    assert store.nbytes == (3 * d + 2 * 3) * 4                           # nothing kept twice
+
+
+def test_which_positions_a_capture_lacks():
+    dense = Capture(torch.tensor([2, 3, 4, 5]), torch.zeros(4, 1))
+    assert _lacks(dense, Positions.range(3, 5)) is None
+    assert _lacks(dense, Positions.range(0, 8)) == Positions.list([0, 1, 6, 7])
+    assert _lacks(dense, Positions.range(4, 8)) == Positions.range(6, 8)
+    assert _lacks(dense, Positions.list([5, 9, 2])) == Positions.range(9, 10)
+    sparse = Capture(torch.tensor([1, 4, 9]), torch.zeros(3, 1))
+    assert _lacks(sparse, Positions.list([9, 1])) is None
+    assert _lacks(sparse, Positions.range(1, 5)) == Positions.range(2, 4)
+    assert _lacks(sparse, Positions.list([4, 5, 7])) == Positions.list([5, 7])
+
+
+def test_the_limit_drops_the_least_recently_used_entries(fm):
+    d = fm.d_model
+    store, label = Store(fm.spec, limit=3 * d * 4), (1, 0)
+    cks = [CaptureKey(l, "resid_post", None, None, False) for l in range(3)]
+    for ck in cks:
+        store.fill(label, ck, torch.arange(2), torch.zeros(2, d))
+    store.read(label, cks[0], Positions.range(0, 2), "x")                # layer 0 was used last
+    store.evict()
+    assert store.nbytes == 2 * d * 4 and store.blank(label, cks[0], Positions.range(0, 2)) is None
+    assert store.blank(label, cks[1], Positions.range(0, 2)) == Positions.range(0, 2)
+    store.limit = 1
+    store.evict()
+    assert len(store) == 1                                   # the most recent always stays
+
+
+# -- what is kept is what a run of its own gives ----------------------------------------------
+
+MODULES = ("resid_post", "resid_pre", "resid_mid", "attn_out", "mlp_out")
+
+
+def _tokens(rng, n):
+    kind = rng.choice(["one", "back", "run", "list", "all"])
+    if kind == "one":
+        return rng.randrange(n)
+    if kind == "back":
+        return -rng.randrange(1, n + 1)
+    if kind == "run":
+        a = rng.randrange(n)
+        return slice(a, rng.randrange(a + 1, n + 1))
+    if kind == "list":
+        return rng.sample(range(n), rng.randrange(1, min(n, 4) + 1))
+    return slice(None)
+
+
+def _layers(rng, n):
+    kind = rng.choice(["one", "one", "run", "list"])
+    if kind == "one":
+        return rng.randrange(n)
+    if kind == "run":
+        a = rng.randrange(n)
+        return slice(a, rng.randrange(a + 1, n + 1))
+    return rng.sample(range(n), rng.randrange(1, min(n, 3) + 1))
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_what_is_kept_equals_a_run_of_its_own(fm, seed):
+    """Random edits, clones and reads, in any order: every reference, the old
+    ones too, shows what a run of its own would. This is the rectangular
+    rule's test: an entry found under an older edit, or kept by another prompt,
+    must be the entry."""
+    rng = random.Random(seed)
+    g = torch.Generator().manual_seed(seed)
+    prompts = [fm.prompt(f"{TEXT} {seed}"), fm.prompt(f"A second prompt of some length, number {seed}")]
+    refs, shown = [], []
+    with watching(fm) as runs:
+        for step in range(60):
+            p = rng.choice(prompts)
+            n, roll = len(p), rng.random()
+            if roll < 0.25:                                  # an edit
+                place = getattr(p[_tokens(rng, n)][_layers(rng, fm.n_layers)], rng.choice(MODULES))
+                op = rng.choice(["add", "scale", "set", "zero"])
+                if op == "add":
+                    place += torch.randn(fm.d_model, generator=g)
+                elif op == "scale":
+                    place *= rng.choice([0.5, -1.0, 2.0])
+                elif op == "set":
+                    place.copy_(torch.randn(fm.d_model, generator=g))
+                else:
+                    place.zero_()
+            elif roll < 0.32 and len(prompts) < 6:           # a branch
+                prompts.append(p.clone())
+            elif roll < 0.4 and refs:                        # a reference made earlier, again
+                i = rng.randrange(len(refs))
+                assert torch.equal(refs[i].cpu(), shown[i])
+            else:                                            # a read
+                ref = getattr(p[_tokens(rng, n)][_layers(rng, fm.n_layers)], rng.choice(MODULES))
+                got = ref.cpu()
+                assert torch.allclose(got, fresh(fm, ref), atol=1e-5, rtol=1e-5), (seed, step, ref)
+                refs.append(ref)
+                shown.append(got)
+        asked = len(runs)
+        for ref, was in zip(refs, shown):                    # every one of them, once more
+            assert torch.equal(ref.cpu(), was)
+        assert len(runs) == asked                            # all from the store

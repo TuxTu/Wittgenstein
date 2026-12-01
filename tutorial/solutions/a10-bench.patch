@@ -1,0 +1,87 @@
+diff --git a/scripts/bench_kernels.py b/scripts/bench_kernels.py
+new file mode 100644
+index 0000000..8868f2d
+--- /dev/null
++++ b/scripts/bench_kernels.py
+@@ -0,0 +1,81 @@
++"""The serving runtime's two kernel paths, timed: when does one gather/scatter
++beat a slice per segment?
++
++``serving.forward.OpGroup.finalize`` applies an op group as in-place slices
++when it has at most SLICE_MAX_SEGMENTS segments, or when its segments average
++SLICE_MIN_AVG_ROWS rows; else as one gather/scatter. This measures both paths
++of an ``add`` over S segments of a given length, spaced apart.
++
++    witt_python scripts/bench_kernels.py [--device cuda|cpu] [--width 4096] [--quick]
++"""
++import argparse
++import statistics
++import sys
++import time
++
++import torch
++
++from witt.backends.serving.forward import SLICE_MAX_SEGMENTS, OpGroup, apply_plain
++from witt.wire import ranges_index
++
++
++def group(segs, use_slices: bool, device) -> OpGroup:
++    """An add over ``segs`` [(first row, end row, value)], on the path asked for."""
++    g = OpGroup(0, "add", None, 1.0, None, segs=list(segs))
++    g.use_slices = use_slices
++    if not use_slices:
++        g.rows = ranges_index([(lo, hi) for lo, hi, _ in segs]).to(device)
++        g.values = torch.cat([v.expand(hi - lo, -1) for lo, hi, v in segs])
++    return g
++
++
++def timed(fn, device, repeats: int) -> float:
++    """Median microseconds per call."""
++    sync = torch.cuda.synchronize if torch.device(device).type == "cuda" else (lambda: None)
++    for _ in range(3):
++        fn()
++    sync()
++    times = []
++    for _ in range(repeats):
++        t0 = time.perf_counter()
++        fn()
++        sync()
++        times.append((time.perf_counter() - t0) * 1e6)
++    return statistics.median(times)
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
++    ap.add_argument("--width", type=int, default=4096)
++    ap.add_argument("--quick", action="store_true")
++    args = ap.parse_args()
++    lengths = (1, 64) if args.quick else (1, 2, 4, 8, 16, 32, 64, 128)   # around SLICE_MIN_AVG_ROWS
++    counts = (1, 8, 64) if args.quick else (1, 2, 4, 8, 16, 32, 64, 128, 256)
++    repeats = 20 if args.quick else 100
++    for rows in lengths:
++        crossover = None
++        for s in counts:
++            x = torch.randn(2 * s * rows, args.width, device=args.device)
++            segs = [(2 * i * rows, (2 * i + 1) * rows, torch.randn(args.width, device=args.device))
++                    for i in range(s)]
++            sl, ga = group(segs, True, args.device), group(segs, False, args.device)
++            a, b = x.clone(), x.clone()
++            apply_plain(a, sl)
++            apply_plain(b, ga)
++            if not torch.allclose(a, b):
++                print(f"rows={rows} segments={s}: the two paths disagree", file=sys.stderr)
++                return 1
++            t_sl = timed(lambda: apply_plain(x, sl), args.device, repeats)
++            t_ga = timed(lambda: apply_plain(x, ga), args.device, repeats)
++            faster = "slices" if t_sl <= t_ga else "gather"
++            if faster == "gather" and crossover is None:
++                crossover = s
++            print(f"rows={rows} segments={s} slices_us={t_sl:.1f} gather_us={t_ga:.1f} faster={faster}")
++        print(f"rows={rows} crossover={crossover if crossover is not None else 'none'}")
++    print(f"# today: slices up to SLICE_MAX_SEGMENTS={SLICE_MAX_SEGMENTS} segments ({args.device})")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

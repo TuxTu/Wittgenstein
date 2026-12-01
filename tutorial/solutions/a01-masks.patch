@@ -1,0 +1,124 @@
+diff --git a/docs/guide.md b/docs/guide.md
+index 7bde835..9c17a50 100644
+--- a/docs/guide.md
++++ b/docs/guide.md
+@@ -65,7 +65,7 @@ no single shape (modules differ in width), so an address has no value: using
+ 
+ A value's shape is `(token?, layer?, *features)`: the addressing order, with a
+ single index dropping its axis. A selector is an int, a slice, a list or an
+-integer tensor; a boolean mask is refused (select `mask.nonzero()`). Prefer
++integer tensor, or a boolean mask as long as its axis (its True positions). Prefer
+ `p[:, 5]` to `p[:][5]` when you mean a tensor index: both address "every token,
+ layer 5", but on the tensor `x = p[:, 5].resid_post`, `x[:][5]` is row 5, as in
+ torch. On a hybrid or MoE model, `m.spec.layers_with("attn_z")` lists the layers
+diff --git a/witt/frontend/address.py b/witt/frontend/address.py
+index 34977ae..d4f183e 100644
+--- a/witt/frontend/address.py
++++ b/witt/frontend/address.py
+@@ -319,7 +319,7 @@ def bind_next(pre: Location, key) -> ActivationRef:
+                 return bind_next(Location(root, pre.version, pre.tokens, ir.Index(-1)), key)
+             raise SiteError(f"bind a layer before the module {key!r} "
+                             f"(addressing is root[tokens][layers].module)")
+-        layers = ir.sel(key)
++        layers = ir.sel(key, root._model.spec.n_layers)
+         ir.resolve_layers(layers, root._model.spec.n_layers)         # a bad layer fails here
+         return address_at(Location(root, pre.version, pre.tokens, layers))
+     if not isinstance(key, str):
+diff --git a/witt/frontend/roots.py b/witt/frontend/roots.py
+index 00246d4..b48c9dc 100644
+--- a/witt/frontend/roots.py
++++ b/witt/frontend/roots.py
+@@ -199,7 +199,7 @@ class Prompt(Root):
+             if step != 1:
+                 raise ValueError("stepped slices are not supported")
+             return ir.Slice(a, max(a, b))
+-        s = ir.sel(key)
++        s = ir.sel(key, len(self))
+         n = len(self)
+         first = s.i if isinstance(s, ir.Index) else min(s.items) if isinstance(s, ir.Items) and s.items else 0
+         if first < -n:
+@@ -346,7 +346,7 @@ class Generation(Root):
+         """The same selectors as a prompt's (``ir.sel``), over the generated
+         positions whose activations exist: g[0] is the first generated token."""
+         n, P = len(self), len(self.prompt)
+-        s = ir.sel(key)
++        s = ir.sel(key, n)
+ 
+         def at(i: int) -> int:
+             j = i + n if i < 0 else i
+diff --git a/witt/ir.py b/witt/ir.py
+index 103704f..bf5a9d7 100644
+--- a/witt/ir.py
++++ b/witt/ir.py
+@@ -104,12 +104,38 @@ def fmt(s: Sel) -> str:
+     return str(list(s.items))
+ 
+ 
+-def sel(key) -> Sel:
+-    """Build a selector from what a user would put in brackets."""
++def mask_positions(mask, n: int) -> List[int]:
++    """The positions a boolean mask selects on an axis of length ``n``: where it
++    is True, in ascending order (none for an all-False mask). ``mask`` is a 1-D
++    bool tensor or a list of bools, one per position; another length is a
++    ValueError."""
++    if isinstance(mask, torch.Tensor) and mask.dim() != 1:
++        raise ValueError(f"a boolean mask is 1-D, not {mask.dim()}-D")
++    flags = mask.tolist() if isinstance(mask, torch.Tensor) else list(mask)
++    if len(flags) != n:
++        raise ValueError(f"a boolean mask of {len(flags)} for an axis of {n}: "
++                         f"give one flag per position")
++    return [i for i, on in enumerate(flags) if on]
++
++
++def _is_mask(key) -> bool:
++    if isinstance(key, torch.Tensor):
++        return key.dtype == torch.bool
++    return isinstance(key, (list, tuple)) and len(key) > 0 and all(isinstance(i, bool) for i in key)
++
++
++def sel(key, n: Optional[int] = None) -> Sel:
++    """Build a selector from what a user would put in brackets. ``n`` is the
++    length of the axis it binds: given it, a boolean mask selects its True
++    positions (``mask_positions``); without it, a mask is refused."""
+     if isinstance(key, (Index, Slice, Items)):
+         return key
+     if isinstance(key, bool):
+         raise TypeError("bool is not a selector")
++    if _is_mask(key):
++        if n is None:
++            raise TypeError(_MASK)
++        return sel(mask_positions(key, n))         # no position: [], which selects nothing
+     if isinstance(key, int):
+         return Index(key)
+     if isinstance(key, slice):
+@@ -117,8 +143,6 @@ def sel(key) -> Sel:
+             raise ValueError("stepped slices are not supported")
+         return Slice(0 if key.start is None else key.start, key.stop)
+     if isinstance(key, torch.Tensor):
+-        if key.dtype == torch.bool:
+-            raise TypeError(_MASK)
+         if key.is_floating_point():
+             raise TypeError("positions are integers, not a floating-point tensor")
+         if key.dim() == 0:
+@@ -126,7 +150,8 @@ def sel(key) -> Sel:
+         key = key.flatten().tolist()
+     if isinstance(key, (list, tuple, range)):
+         if any(isinstance(i, bool) for i in key):
+-            raise TypeError(_MASK)
++            raise TypeError(f"{list(key)!r} mixes bools and positions: select with positions "
++                            f"(ints) or with a boolean mask (one bool per position)")
+         return Items(list(key)) if len(key) else Slice(0, 0)      # [] selects nothing, like 3:3
+     try:
+         return Index(operator.index(key))          # numpy integers and the like
+@@ -134,8 +159,9 @@ def sel(key) -> Sel:
+         raise TypeError(f"cannot select with {type(key).__name__}") from None
+ 
+ 
+-_MASK = ("a boolean mask is not a selector (its True and False would be read as positions 1 "
+-         "and 0); select the positions it marks: mask.nonzero().flatten().tolist()")
++_MASK = ("a boolean mask selects on an axis of known length, so use it where that axis is "
++         "bound (p[mask], p[tokens][mask]); here, select the positions it marks: "
++         "mask.nonzero().flatten().tolist()")
+ 
+ 
+ # ---------------------------------------------------------------------------

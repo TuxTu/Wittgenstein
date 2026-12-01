@@ -1,0 +1,85 @@
+diff --git a/docs/guide.md b/docs/guide.md
+index 283c3d9..f0b3705 100644
+--- a/docs/guide.md
++++ b/docs/guide.md
+@@ -300,9 +300,10 @@ never fed back), and `gen[:][-1].logits` row i predicts `gen.token_ids[i + 1]`.
+ Reading prompt positions next to a generation of the same version costs no
+ extra forward. Sampling is greedy at temperature 0; otherwise from the tempered
+ distribution, restricted by `top_k` (0: all tokens), `min_p` (the tokens at
+-least that share of the most likely one's probability; 0: all tokens; the
+-torch engine only, for now) and then `top_p` (the smallest set reaching that
+-probability). `gen.logprob()` scores the sampled tokens
++least that share of the most likely one's probability; 0: all tokens) and
++then `top_p` (the smallest set reaching that probability). SGLang cuts to
++`min_p` after `top_p`, so it refuses the two together, and refuses `min_p` in
++its deterministic mode (so with a `seed`). `gen.logprob()` scores the sampled tokens
+ under the model's own distribution (temperature 1, untruncated), and
+ `p.logprob()` the prompt's own tokens, each given the ones before it.
+ 
+diff --git a/witt/backends/sglang/__init__.py b/witt/backends/sglang/__init__.py
+index 5d6efac..4fbc133 100644
+--- a/witt/backends/sglang/__init__.py
++++ b/witt/backends/sglang/__init__.py
+@@ -38,14 +38,23 @@ from ..serving.store import ENV_STORE, Store
+ RESULT_KEY = "witt"
+ 
+ 
+-def _sampling(s: Sampling) -> dict:
+-    """witt's sampling as SGLang's sampling_params."""
+-    if s.min_p > 0:
+-        raise BackendError("min_p is not passed to SGLang yet, and ignoring it would sample from "
+-                           "another distribution: sample with min_p on the torch engine "
+-                           "(witt.load(path, engine='torch')), or pass it to SGLang "
+-                           "(tutorial A11, tutorial/11-engines.md part 2)")
+-    out = {"temperature": s.temperature, "top_p": s.top_p, "top_k": s.top_k if s.top_k > 0 else -1}
++def _sampling(s: Sampling, deterministic: bool = False) -> dict:
++    """witt's sampling as SGLang's sampling_params (``deterministic``: the engine
++    runs in its deterministic mode). Refused where SGLang's sampler would not
++    sample as ``Sampling`` defines it."""
++    if s.min_p > 0 and s.top_p < 1:
++        raise BackendError("min_p with top_p < 1 is refused on SGLang: its sampler cuts to min_p "
++                           "after top_p, while witt (and the torch and vllm engines) cuts before, "
++                           "so it would sample from another distribution. Use min_p or top_p "
++                           "alone on SGLang, or both on the torch or vllm engine")
++    if s.min_p > 0 and (deterministic or s.seed is not None):
++        raise BackendError("min_p is refused in SGLang's deterministic mode, which a seed needs: "
++                           "that mode seeds every request, and SGLang's sampler asserts that no "
++                           "seed comes with min_p, which stops the engine. Sample with min_p "
++                           "unseeded on an SGLang engine started without "
++                           "enable_deterministic_inference, or on the torch or vllm engine")
++    out = {"temperature": s.temperature, "top_p": s.top_p, "top_k": s.top_k if s.top_k > 0 else -1,
++           "min_p": s.min_p}
+     if s.seed is not None:
+         out["sampling_seed"] = s.seed
+     return out
+@@ -90,7 +99,7 @@ class SGLangBackend:
+         kwargs = dict(
+             input_ids=[list(r.input_ids) for r in requests],
+             sampling_params=[{"max_new_tokens": r.max_new_tokens, "ignore_eos": True,
+-                              **_sampling(r.sampling)} for r in requests],
++                              **_sampling(r.sampling, self.deterministic)} for r in requests],
+         )
+         if any(r.sampling.seed is not None for r in requests) and not self.deterministic:
+             raise BackendError("a seeded sample on SGLang needs its deterministic mode: "
+diff --git a/witt/backends/vllm/__init__.py b/witt/backends/vllm/__init__.py
+index a656f67..155a0f8 100644
+--- a/witt/backends/vllm/__init__.py
++++ b/witt/backends/vllm/__init__.py
+@@ -38,13 +38,10 @@ from . import plugin
+ 
+ 
+ def _sampling(s: Sampling) -> dict:
+-    """witt's sampling as vLLM's SamplingParams fields."""
+-    if s.min_p > 0:
+-        raise BackendError("min_p is not passed to vLLM yet, and ignoring it would sample from "
+-                           "another distribution: sample with min_p on the torch engine "
+-                           "(witt.load(path, engine='torch')), or pass it to vLLM "
+-                           "(tutorial A11, tutorial/11-engines.md part 2)")
+-    return dict(temperature=s.temperature, top_p=s.top_p, top_k=max(s.top_k, 0), seed=s.seed)
++    """witt's sampling as vLLM's SamplingParams fields. vLLM cuts in witt's order:
++    temperature, min_p, then top_k and top_p (min_p and top_k commute)."""
++    return dict(temperature=s.temperature, top_p=s.top_p, top_k=max(s.top_k, 0), min_p=s.min_p,
++                seed=s.seed)
+ 
+ 
+ class VLLMBackend:

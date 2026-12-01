@@ -1,0 +1,117 @@
+diff --git a/docs/guide.md b/docs/guide.md
+index 9a9ff42..b6f3f24 100644
+--- a/docs/guide.md
++++ b/docs/guide.md
+@@ -285,7 +285,9 @@ one generated at the step before), `ev.values` each value at that position
+ (evaluated one row at a time), and `ev.previous` the event one position back,
+ whose state predicted this token. `when` picks the events reported: `None`
+ (every position), token ids, strings (reported where the generated text
+-completes one), or any `callable(ev)`, such as `lambda ev: float(ev["score"]) > 3`.
++completes one), compiled patterns (`re.compile(r"\d+")`: where a match in all
++the generated text so far ends), or any `callable(ev)`, such as
++`lambda ev: float(ev["score"]) > 3`.
+ Iterating runs the generation in a background thread; `mon.run(callback)` runs
+ it in the calling thread and calls back from the thread that receives the
+ rows (a callback must not compute: the model is busy). A group is monitored
+diff --git a/witt/frontend/monitor.py b/witt/frontend/monitor.py
+index 1fc3cbb..c80805e 100644
+--- a/witt/frontend/monitor.py
++++ b/witt/frontend/monitor.py
+@@ -21,8 +21,9 @@ that one position (so ``ev["score"]`` is ``score[i]``).
+     None             every position
+     int, [ints]      the token at the position is one of these ids
+     str, [strs]      the generated text, up to this token, completes an occurrence of one
++    re.compile(...)  a match of the pattern in the generated text, up to this token, ends in it
+     callable(ev)     any test, e.g. ``lambda ev: float(ev["score"]) > 3``
+-    a list           any of its items (ids, strings and tests mixed)
++    a list           any of its items (ids, strings, patterns and tests mixed)
+ 
+ ``ev.previous`` is the event one position back (None at the first), reported or not: the state
+ that predicted this token.
+@@ -38,9 +39,10 @@ tokens, so its events then arrive together.
+ from __future__ import annotations
+ 
+ import queue
++import re
+ import threading
+ import time
+-from typing import Any, Callable, Dict, List, Optional
++from typing import Any, Callable, Dict, List, Optional, Tuple
+ 
+ import torch
+ 
+@@ -341,43 +343,58 @@ def _trigger(when, tokenizer) -> Callable[[Event], bool]:
+     if callable(when):
+         return when
+     try:
+-        items = [when] if isinstance(when, (int, str)) else list(when)
++        items = [when] if isinstance(when, (int, str, re.Pattern)) else list(when)
+     except TypeError:
+-        raise TypeError(f"when: {when!r} is not a token id, a string or a callable(event) "
+-                        f"(nor a list of them)") from None
++        raise TypeError(f"when: {when!r} is not a token id, a string, a pattern or a "
++                        f"callable(event) (nor a list of them)") from None
+     if not items:
+         raise ValueError("when: an empty list never fires; when=None reports every position")
+-    ids, texts, tests = set(), [], []
++    ids, texts, patterns, tests = set(), [], [], []
+     for item in items:                            # one by one: duplicates are fine
+         if isinstance(item, int) and not isinstance(item, bool):
+             ids.add(item)
+         elif isinstance(item, str):
+             texts.append(item)
++        elif isinstance(item, re.Pattern) and isinstance(item.pattern, str):
++            patterns.append(item)
+         elif callable(item):
+             tests.append(item)
+         else:
+-            raise TypeError(f"when: {item!r} is not a token id, a string or a "
+-                            f"callable(event) (nor a list of them)")
+-    def ends_here(toks: List[int], text: str) -> bool:
+-        """Whether an occurrence of ``text`` ends within the last token's
+-        characters. The window of tokens grows until the characters before the
+-        last token can hold all of the text but one (and one more, for a
+-        character split across a token boundary): however the model spells it."""
+-        w = 2
++            raise TypeError(f"when: {item!r} is not a token id, a string, a compiled pattern "
++                            f"of text or a callable(event) (nor a list of them)")
++
++    def window(toks: List[int], reach: Optional[int]) -> Tuple[str, int]:
++        """The text of the last tokens, and how many of its characters come
++        before the last token. The window of tokens doubles until those
++        characters number more than ``reach``, a text's length: all of an
++        occurrence that ends in the last token, with characters to spare for one
++        split across the window's edge, however the model spells it. No reach
++        (a pattern's match has no fixed length): every token."""
++        w = 2 if reach is not None else len(toks)
+         while True:
+             tail = toks[-w:]
+             before = len(tokenizer.decode(tail[:-1]))
+-            if before > len(text) or w >= len(toks):
++            if w >= len(toks) or before > reach:
+                 break
+             w *= 2
+-        at = tokenizer.decode(tail).find(text, max(0, before - len(text) + 1))
++        return tokenizer.decode(tail), before
++
++    def ends_here(toks: List[int], text: str) -> bool:
++        """Whether an occurrence of ``text`` ends within the last token's characters."""
++        full, before = window(toks, len(text))
++        at = full.find(text, max(0, before - len(text) + 1))
+         return at >= 0 and at + len(text) > before
+ 
+     def test(ev: Event) -> bool:
+         if ev.token in ids or any(f(ev) for f in tests):
+             return True
+-        if not texts:
++        if not texts and not patterns:
+             return False
+         toks = [t for t in ev.token_ids if t >= 0]
+-        return any(ends_here(toks, text) for text in texts)
++        if any(ends_here(toks, text) for text in texts):
++            return True
++        if not patterns:
++            return False
++        full, before = window(toks, None)         # all the text so far: linear in it, per event
++        return any(m.end() > before for p in patterns for m in p.finditer(full))
+     return test

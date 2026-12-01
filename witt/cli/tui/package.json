@@ -1,0 +1,10 @@
+{
+  "name": "witt-tui",
+  "version": "0.1.0",
+  "description": "The terminal interface of witt: inspect and edit the hidden states of a language model",
+  "type": "module",
+  "bin": { "witt-tui": "main.mjs" },
+  "files": ["*.mjs"],
+  "engines": { "node": ">=18" },
+  "license": "MIT"
+}

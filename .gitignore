@@ -1,16 +1,19 @@
-# IDEs and Editors
-.vscode/
-.idea/
-
-# Python
+# runtime artefacts — recreate with scripts/setup.sh / apptainer pull (see README)
+/containers
+.venv-*/
+logs/
 __pycache__/
 *.pyc
+.pytest_cache/
+*.egg-info/
+/models
+snapshots/
+data/
+
+# from the original repository
+.vscode/
+.idea/
 *.pyo
 *.pyd
-
-# Environment variables
 .env
-
-# Claude code
 .claude/
-

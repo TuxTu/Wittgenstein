@@ -1,0 +1,41 @@
+diff --git a/witt/compile.py b/witt/compile.py
+index 4d2edb7..72781de 100644
+--- a/witt/compile.py
++++ b/witt/compile.py
+@@ -221,6 +221,7 @@ def plan(prompts: Dict[str, Prompt], wants: Sequence[Value], runs: Sequence[Run]
+     stages = _stages(states)
+     _mark_differentiable(stages, states, differentiable)
+     alias = _ride_along(states)
++    alias.update(_dedup(states))
+     if alias:
+         stages = _stages(states)
+     _check_computed(states)
+@@ -366,6 +367,28 @@ def _ride_along(states: Dict[StateKey, State]) -> Dict[StateKey, StateKey]:
+     return alias
+ 
+ 
++def _dedup(states: Dict[StateKey, State]) -> Dict[StateKey, StateKey]:
++    """Prompt-only states with the same tokens and the same patches compute the
++    same activations: the first serves the others. Returns their aliases."""
++    first: Dict[Tuple, StateKey] = {}
++    alias: Dict[StateKey, StateKey] = {}
++    for key in [k for k in states if k[2] is None]:
++        st = states[key]
++        if st.max_new_tokens or st.on_torch or st.prompt.extends is not None:
++            continue
++        target = first.setdefault((tuple(st.prompt.input_ids), tuple(map(id, st.patches))), key)
++        if target == key:
++            continue
++        for ck, cov in st.coverage.items():
++            states[target].coverage.setdefault(ck, _Coverage()).merge(cov)
++        alias[key] = target
++        del states[key]
++    if alias:
++        for st in states.values():
++            st.deps = {alias.get(d, d) for d in st.deps}
++    return alias
++
++
+ def _check_computed(states: Dict[StateKey, State]) -> None:
+     for st in states.values():
+         limit = st.computed_limit()

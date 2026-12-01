@@ -1,0 +1,126 @@
+diff --git a/docs/compile-interface.md b/docs/compile-interface.md
+index c097a54..6e6ccbc 100644
+--- a/docs/compile-interface.md
++++ b/docs/compile-interface.md
+@@ -93,7 +93,7 @@ plan(prompts, wants, runs, spec, known_runs=()) -> Plan
+   `extends` it) sets them as constants instead. A prompt that extends a latent
+   run with `through_latent` keeps the `feedback` op live; it runs on the torch
+   backend, which cuts the prefill at the fed positions and runs them in order.
+-* **Ops**: `project_out` directions are orthonormalized (SVD) into a `(k, d)`
++* **Ops**: `project_out` and `reflect` directions are orthonormalized (SVD) into a `(k, d)`
+   basis of their span (dependent directions dropped); feature edits carry the SAE editor pack `(k, 2d + 3)` from `witt.sae`
+   (encoder rows, decoder rows, folded bias, threshold, argument); a `lowrank`
+   edit its `(r, 2d + 1)` pack. A value keeps its autograd graph when the state
+@@ -106,8 +106,8 @@ plan(prompts, wants, runs, spec, known_runs=()) -> Plan
+ ```python
+ Positions.range(start, stop=None) · Positions.list([...])
+ WireOp(layer, module, positions, kind, value=None, scale=1.0, cols=None, source=None)
+-    kind: one of witt.edits.KIND: set | add | scale | project_out | feature_set | feature_scale |
+-          lowrank | clamp | add_normed | route | block | feedback
++    kind: one of witt.edits.KIND: set | add | scale | project_out | reflect | feature_set |
++          feature_scale | lowrank | clamp | add_normed | route | block | feedback
+ WireRead(name, layer, module, positions, cols=None, transform=None, grad=False, live=False)
+ WireProgram(ops, reads, spec)
+ WireResult(reads={name: (positions, data)}, probes={name: zero probe})
+diff --git a/docs/guide.md b/docs/guide.md
+index 7bde835..17dc5f5 100644
+--- a/docs/guide.md
++++ b/docs/guide.md
+@@ -261,6 +261,7 @@ PyTorch's in-place methods, they end in an underscore.
+ 
+ ```python
+ x.project_out_(directions)                 # remove a subspace (a refusal direction)
++x.reflect_(directions)                     # flip the sign of the component in a subspace
+ x.clamp_along_(axis, min=tau)              # bound the projection on a direction (activation capping)
+ x.add_normed_(v)                           # x + ‖x‖·v̂: injection at the state's own scale
+ x.add_lowrank_(A, b, B)                    # x + (x·A + b)·B: a learned low-rank intervention (§5)
+@@ -607,7 +608,7 @@ The rest is `torch`. These are all the names to know.
+ | roots | `m.prompt(text or ids)`, `m.prompts([...])`, `m.chat(messages)`; `p.clone()`, `p.generate(n, ...)`, `p.logprob()`, `p.token_ids`, `p.tokens`, `p.text`, `p.version` |
+ | addresses | `p[tokens][layers].module`; `witt.GEN`, `witt.ALL`; chat spans `c.user[0]`; `witt.MODULES` |
+ | generations | `g.text`, `g.tokens`, `g.token_ids`, `g[tokens][layers].module`, `g.logprob()` |
+-| edits | PyTorch's in-place operations, and `project_out_`, `clamp_along_`, `add_normed_`, `add_lowrank_`, `set_features_`, `scale_features_`, `route_`, `block_` |
++| edits | PyTorch's in-place operations, and `project_out_`, `reflect_`, `clamp_along_`, `add_normed_`, `add_lowrank_`, `set_features_`, `scale_features_`, `route_`, `block_` |
+ | reductions | PyTorch's (§7), and `x.lens()`, `logits.next_logprob()`, `witt.SAE` |
+ | computing | looking at a value; `witt.compute(*values)` for one plan; `witt.monitor(g, when=..., **values)` |
+ | gradients | `torch.autograd.grad`, `.backward()`, `.retain_grad()` / `.grad`, `torch.no_grad()` |
+diff --git a/tests/test_runtime_cpu.py b/tests/test_runtime_cpu.py
+index fb4eb84..a418282 100644
+--- a/tests/test_runtime_cpu.py
++++ b/tests/test_runtime_cpu.py
+@@ -44,7 +44,7 @@ def _matrix(kind, width, seed):
+     """The op's matrix (project_out basis, SAE editor, low-rank pack) and what the
+     reference needs to apply it by definition (the SAE, or (A, b, B))."""
+     g = torch.Generator().manual_seed(seed)
+-    if kind == "project_out":
++    if kind in edits.BASIS_VALUED:
+         return torch.linalg.qr(torch.randn(width, 2, generator=g))[0].T.contiguous(), None
+     if kind.startswith("feature"):
+         sae = random_sae(width, g, width=8)
+@@ -92,6 +92,9 @@ def _reference(x, kind, segs, scale, matrix, cols, extra=None):
+             elif kind == "project_out":
+                 s = t[row].float()
+                 t[row] = s - (s @ matrix.T) @ matrix
++            elif kind == "reflect":
++                s = t[row].float()
++                t[row] = s - 2 * (s @ matrix.T) @ matrix
+             elif kind == "lowrank":
+                 a, b, B = extra
+                 t[row] = t[row] + (t[row] @ a + b) @ B
+diff --git a/witt/edits.py b/witt/edits.py
+index 677211f..4b0f5a5 100644
+--- a/witt/edits.py
++++ b/witt/edits.py
+@@ -7,6 +7,7 @@ runtime applies it in place on its fused residual path (tested against it).
+     add            x' = x + v
+     scale          x' = s · x
+     project_out    x' = x − (x·Bᵀ)·B               B (k, d) with orthonormal rows
++    reflect        x' = x − 2·(x·Bᵀ)·B             B as above: the span's component changes sign
+     feature_set    x' = x + (v − f(x))·W_dec       SAE features clamped (witt.sae)
+     feature_scale  x' = x + (s·f(x) − f(x))·W_dec
+     lowrank        x' = x + (x·A + b)·B            (witt.lowrank)
+@@ -19,8 +20,8 @@ runtime applies it in place on its fused residual path (tested against it).
+     feedback       embed[p] = source[p − 1]: the model's own state as the next input
+ 
+ Arithmetic is fp32, cast back to the site's dtype. Every function is out of
+-place and differentiable in x and in the value (the compiler passes a
+-``project_out`` basis and a ``block`` mask as constants).
++place and differentiable in x and in the value (the compiler passes a basis
++(``project_out``, ``reflect``) and a ``block`` mask as constants).
+ """
+ from __future__ import annotations
+ 
+@@ -63,6 +64,7 @@ KIND: Dict[str, Kind] = {k.name: k for k in (
+     Kind("add", "rows"),
+     Kind("scale", "none"),
+     Kind("project_out", "basis", dependent=True),
++    Kind("reflect", "basis", dependent=True),
+     Kind("feature_set", "matrix", dependent=True),
+     Kind("feature_scale", "matrix", dependent=True),
+     Kind("lowrank", "matrix", dependent=True),
+@@ -98,6 +100,9 @@ def delta(kind: str, x: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
+     if kind == "project_out":
+         b = matrix.float().reshape(-1, x.shape[1])
+         return -(x @ b.T) @ b
++    if kind == "reflect":                     # the span's component, removed twice
++        b = matrix.float().reshape(-1, x.shape[1])
++        return -2 * ((x @ b.T) @ b)
+     if kind == "lowrank":
+         return lowrank.delta(x, matrix)
+     if kind in ("feature_set", "feature_scale"):
+diff --git a/witt/frontend/ref.py b/witt/frontend/ref.py
+index ec0cbd2..95eccad 100644
+--- a/witt/frontend/ref.py
++++ b/witt/frontend/ref.py
+@@ -1055,6 +1055,12 @@ class ActivationRef:
+         orthonormalized for you), e.g. a refusal direction."""
+         return self._edit("project_out", directions)
+ 
++    def reflect_(self, directions):
++        """x' = x − 2·Σᵢ (x·uᵢ)uᵢ: flip the sign of the component in the span of
++        ``directions`` ((k, d) or (d,); orthonormalized for you), keep the rest.
++        Reflecting twice changes nothing."""
++        return self._edit("reflect", directions)
++
+     def clamp_along_(self, directions, min=None, max=None):
+         """Bound the projection on each direction: x' = x + Σᵢ (clamp(x·uᵢ, min,
+         max) − x·uᵢ)·uᵢ, u the directions normalized (several must be

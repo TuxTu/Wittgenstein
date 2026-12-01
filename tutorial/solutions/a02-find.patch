@@ -1,0 +1,85 @@
+diff --git a/docs/guide.md b/docs/guide.md
+index 0b2fb99..c517e39 100644
+--- a/docs/guide.md
++++ b/docs/guide.md
+@@ -510,6 +510,7 @@ g[0]                                    # one member: a prompt
+ c = m.chat([{"role": "user", "content": "Is Canberra the capital?"}])
+ c[c.user[0]][10].resid_post             # every token of the user message
+ c[c.user[0][-1]][10].resid_post         # its last token
++c[c.find("Canberra")][10].resid_post    # the tokens of a text (any prompt with text)
+ ```
+ 
+ A group read that would be ragged across members is an error, never padding;
+diff --git a/witt/frontend/chat.py b/witt/frontend/chat.py
+index 8f3cad0..18c7eb4 100644
+--- a/witt/frontend/chat.py
++++ b/witt/frontend/chat.py
+@@ -29,7 +29,7 @@ class Chat(Prompt):
+         enc = tok(text, add_special_tokens=False, return_offsets_mapping=True)
+         super().__init__(model, enc["input_ids"], text)
+         self.chat_messages = [dict(m) for m in messages]
+-        offsets = enc["offset_mapping"]
++        offsets = self._char_offsets = [tuple(o) for o in enc["offset_mapping"]]   # find() reuses them
+         self.messages: List[Optional[Span]] = []
+         cursor = 0
+         for m in messages:
+diff --git a/witt/frontend/roots.py b/witt/frontend/roots.py
+index 81e87e7..ae758cf 100644
+--- a/witt/frontend/roots.py
++++ b/witt/frontend/roots.py
+@@ -132,6 +132,8 @@ class Prompt(Root):
+     """A tokenized input and the edits made to its run: the root of its hidden
+     states' addresses."""
+ 
++    _char_offsets: Optional[List[Tuple[int, int]]] = None      # each token's characters in text
++
+     def __init__(self, model, token_ids: List[int], text: Optional[str] = None):
+         """``token_ids``: a list of ints, owned by the prompt from now on
+         (``Model.prompt`` checks what a caller passes)."""
+@@ -177,6 +179,46 @@ class Prompt(Root):
+         from ..sheet import sheet_of
+         return sheet_of(self._ir_prompt).describe()
+ 
++    def find(self, text: str, occurrence: int = 0) -> Span:
++        """The tokens covering the ``occurrence``-th match of ``text`` in the
++        prompt's text, as a Span labelled ``text``: ``p[p.find("Eiffel")]``.
++        Matches may overlap; they count from 0, and a negative occurrence from
++        the last, as in a list. A token partly in the match is selected whole.
++        ValueError when the prompt has no text (it was made from token ids) or
++        ``text`` does not occur that often."""
++        if self._text is None:
++            raise ValueError("a prompt made from token ids has no text to find in; "
++                             "select its tokens by position")
++        if not text:
++            raise ValueError("find a non-empty text")
++        starts, at = [], self._text.find(text)
++        while at >= 0:
++            starts.append(at)
++            at = self._text.find(text, at + 1)
++        if not -len(starts) <= occurrence < len(starts):
++            raise ValueError(f"{text!r} occurs {len(starts)} times in the prompt's text, "
++                             f"so it has no occurrence {occurrence}")
++        at = starts[occurrence]
++        span = Span.covering(self._offsets(), at, at + len(text), label=text)
++        if span is None:
++            raise ValueError(f"no token covers {text!r} at character {at}")
++        return span
++
++    def _offsets(self) -> List[Tuple[int, int]]:
++        """Each token's character range in the text, from the tokenization (with
++        or without special tokens) that gives exactly ``token_ids``; computed once."""
++        if self._char_offsets is None:
++            tok = self._model.tokenizer
++            for special in (True, False):            # m.prompt's default first
++                enc = tok(self._text, add_special_tokens=special, return_offsets_mapping=True)
++                if list(enc["input_ids"]) == self.token_ids:
++                    self._char_offsets = [tuple(o) for o in enc["offset_mapping"]]
++                    break
++            else:
++                raise ValueError("the prompt's tokens are not a tokenization of its text, so "
++                                 "they have no character offsets: select them by position")
++        return self._char_offsets
++
+     def clone(self) -> "Prompt":
+         """A new prompt with this one's tokens and its edits so far: a branch to
+         edit further without touching this one (a sweep's variants, a

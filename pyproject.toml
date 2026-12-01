@@ -1,12 +1,27 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "wittgenstein"
 version = "0.1.0"
-description = "Add your description here"
-readme = "README.md"
-requires-python = ">=3.11"
-dependencies = [
-    "accelerate>=1.12.0",
-    "debugpy>=1.8.19",
-    "torch>=2.9.1",
-    "transformers>=4.57.3",
-]
+description = "Read, edit and differentiate the hidden states of language models, at engine speed"
+requires-python = ">=3.10"
+dependencies = ["torch"]
+
+[project.scripts]
+witt = "witt.cli:main"
+
+[project.optional-dependencies]
+sglang = ["sglang==0.5.22"]
+
+# SGLang discovers this through importlib.metadata and runs it in every process.
+[project.entry-points."sglang.srt.plugins"]
+witt = "witt.backends.sglang.plugin:register"
+
+[tool.setuptools.packages.find]
+include = ["witt*"]
+
+# The Node.js interface (witt --tui) ships inside the package.
+[tool.setuptools.package-data]
+"witt.cli" = ["tui/*.mjs", "tui/package.json"]

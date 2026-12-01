@@ -1,0 +1,72 @@
+diff --git a/witt/methods/steering.py b/witt/methods/steering.py
+index b3fd8e9..9a29242 100644
+--- a/witt/methods/steering.py
++++ b/witt/methods/steering.py
+@@ -3,6 +3,7 @@ Learning interventions: steering vectors fit by gradient descent.
+ 
+     v = fit_steering(m, prompts, targets, layer=12)            # supervised
+     v = reinforce_steering(m, prompts, reward, layer=12)       # latent RL
++    s = steering_sweep(m, prompt, v, metric, layers=[...], coefs=[...])   # where and how much
+ 
+ Supervised: maximize the log-probability of target continuations, teacher
+ forced, with the vector added at one layer. Each step is one differentiable
+@@ -16,12 +17,56 @@ ordinary PyTorch training loops: a lazy loss, ``backward()``, ``opt.step()``.
+ """
+ from __future__ import annotations
+ 
+-from typing import Callable, List, Optional, Sequence
++from dataclasses import dataclass
++from typing import Callable, List, Optional, Sequence, Tuple, Union
+ 
+ import torch
+ 
+-from ..frontend.model import Model
+-from ..frontend.roots import GEN
++from ..frontend.model import Model, compute
++from ..frontend.roots import GEN, Prompt
++
++
++@dataclass
++class Sweep:
++    steered: torch.Tensor          # (layers, coefs): the metric of each steered variant
++    baseline: float                # the metric unsteered
++    layers: List[int]
++    coefs: List[float]
++
++    @property
++    def effects(self) -> torch.Tensor:
++        return self.steered - self.baseline
++
++    def best(self) -> Tuple[int, float]:
++        """The (layer, coef) with the largest steered metric."""
++        i = int(self.steered.argmax())
++        return self.layers[i // len(self.coefs)], self.coefs[i % len(self.coefs)]
++
++
++def steering_sweep(m: Model, prompt: Union[str, Sequence[int], Prompt], vector, metric: Callable,
++                   *, layers: Sequence[int], coefs: Sequence[float], module: str = "resid_post",
++                   tokens=None) -> Sweep:
++    """``metric`` of the prompt with ``coef * vector`` added at ``[tokens][layer][module]``,
++    for every layer and coef, and unsteered: one compute."""
++    if not layers or not coefs:
++        raise ValueError("a sweep needs at least one layer and one coef")
++    if isinstance(prompt, Prompt):
++        base = prompt
++    elif isinstance(prompt, str):
++        base = m.prompt(prompt)
++    else:
++        base = m.prompt(list(prompt))
++    vector = torch.as_tensor(vector, dtype=torch.float32)
++    where = slice(None) if tokens is None else tokens
++    values = [metric(base)]
++    for layer in layers:
++        for c in coefs:
++            v = base.clone()                      # the prompt as it is, edits included
++            v[where][layer][module] += c * vector
++            values.append(metric(v))
++    out = compute(values)                         # one plan: the baseline and every variant
++    steered = torch.stack([x.float().reshape(()) for x in out[1:]]).reshape(len(layers), len(coefs))
++    return Sweep(steered, float(out[0]), list(layers), [float(c) for c in coefs])
+ 
+ 
+ def fit_steering(m: Model, prompts: Sequence[str], targets: Sequence[str], layer: int, *,
