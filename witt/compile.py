@@ -41,7 +41,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Callable, Dict, FrozenSet, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import (Callable, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence, Set,
+                    Tuple, Union)
 
 import torch
 
@@ -182,6 +183,21 @@ class State:
         """Positions [0, limit) are computed by this state's run."""
         return computed_limit(len(self.prompt), self.max_new_tokens)
 
+    def tokens_needed(self, n: int, spec: ModelSpec) -> int:
+        """How many of its ``n`` input tokens a run for the blank entries
+        (``fetch``) has to compute: up to the last one an entry depends on. It
+        is the rectangular rule read backwards: a unit at token T depends on
+        the tokens <= T alone, so the tokens after the last one asked for change
+        nothing that is returned. All n when they do: an attention pattern is
+        as wide as the run, and see ``ModelSpec.rope_by_length``."""
+        need = 1
+        for ck, pos in self.fetch.items():
+            if pos.last is None or ck.module == "attn_pattern" or spec.rope_by_length:
+                return n
+            scored = ck.transform is not None and ck.transform.needs_next_token
+            need = max(need, pos.last + 1 + scored)          # ... and the token a score is of
+        return min(need, n)
+
 
 @dataclass
 class Plan:
@@ -189,6 +205,8 @@ class Plan:
     stages: List[List[State]]
     #: a prompt-only state served by a generation of the same version
     alias: Dict[StateKey, StateKey] = field(default_factory=dict)
+    #: every prompt it involves, by id: those of the merged states too
+    prompts: Dict[str, Prompt] = field(default_factory=dict)
 
     def resolve(self, key: StateKey) -> StateKey:
         return self.alias.get(key, key)
@@ -218,12 +236,15 @@ class Plan:
 # Plan
 # ---------------------------------------------------------------------------
 
-def plan(prompts: Dict[str, Prompt], wants: Sequence[Value], runs: Sequence[Run],
-         spec: ModelSpec, known_runs: Sequence[Run] = (), differentiable: bool = True) -> Plan:
-    """``runs`` execute; ``known_runs`` (named generations) execute only when a
-    want or a patch value reads them. ``differentiable=False``: no state is
-    kept on an autograd graph (the caller is under ``torch.no_grad()``)."""
-    p = _Planner(prompts, spec, [*known_runs, *runs])
+def plan(prompts: Mapping[str, Prompt], wants: Sequence[Value], runs: Sequence[Run],
+         spec: ModelSpec, known_runs: Union[Sequence[Run], Mapping[str, Run]] = (),
+         differentiable: bool = True) -> Plan:
+    """``runs`` execute; ``known_runs`` (named generations, or a mapping from
+    their ids) execute only when a want or a patch value reads them.
+    ``differentiable=False``: no state is kept on an autograd graph (the caller
+    is under ``torch.no_grad()``). ``prompts`` and ``known_runs`` are looked up
+    by id, only those the plan involves: a plan costs nothing for the rest."""
+    p = _Planner(prompts, spec, runs, known_runs)
     for r in runs:
         p.state(StateKey(r.prompt, r.version, r.id)).sample_as(r)
     p.close([rd for w in wants for rd in reads_in(w)])
@@ -234,30 +255,34 @@ def plan(prompts: Dict[str, Prompt], wants: Sequence[Value], runs: Sequence[Run]
     if alias:
         stages = _stages(states)
     _check_computed(states)
-    return Plan(states, stages, alias)
+    return Plan(states, stages, alias, p.involved)
 
 
 class _Planner:
     """The states a set of reads needs: theirs, and every state their patch
     values read, transitively."""
 
-    def __init__(self, prompts: Dict[str, Prompt], spec: ModelSpec, runs: Sequence[Run]):
+    def __init__(self, prompts: Mapping[str, Prompt], spec: ModelSpec, runs: Sequence[Run],
+                 known_runs: Union[Sequence[Run], Mapping[str, Run]] = ()):
         self.prompts, self.spec = prompts, spec
         self.states: Dict[StateKey, State] = {}
+        self.involved: Dict[str, Prompt] = {}
         self.named: Dict[str, Run] = {r.id: r for r in runs if r.id is not None}
+        self.known = known_runs if isinstance(known_runs, Mapping) else {r.id: r for r in known_runs}
 
     def state(self, key: StateKey) -> State:
         if key in self.states:
             return self.states[key]
         pid, version, run = key
-        if pid not in self.prompts:
+        p = self.prompts.get(pid)
+        if p is None:
             raise CompileError(f"unknown prompt {pid!r}")
-        p = self.prompts[pid]
+        self.involved[pid] = p
         if not 0 <= version <= p.version:
             raise CompileError(f"{pid}@v{version} does not exist (latest is v{p.version})")
         st = self.states[key] = State(key, p, list(p.patches[:version]))
         if run is not None:
-            r = self.named.get(run)
+            r = self.named.get(run) or self.known.get(run)
             if r is None:
                 raise CompileError(f"generation {run!r} of {pid} is unknown")
             st.sample_as(r)
@@ -272,7 +297,7 @@ class _Planner:
         seen: Set[StateKey] = set()
         while True:
             for rd in reads:
-                _add_capture(self.state(state_key(rd)), rd, self.prompts, self.spec)
+                _add_capture(self.state(state_key(rd)), rd, self.spec)
             reads = []
             for key, st in list(self.states.items()):
                 if key in seen:
@@ -411,9 +436,9 @@ def capture_name(key: CaptureKey) -> str:
             + ("!grad" if grad else ""))
 
 
-def _add_capture(st: State, rd: Read, prompts: Dict[str, Prompt], spec: ModelSpec) -> None:
+def _add_capture(st: State, rd: Read, spec: ModelSpec) -> None:
     region, keys = rd.region, st.computed_limit()
-    pos = token_positions(region.tokens, len(prompts[region.prompt]))
+    pos = token_positions(region.tokens, len(st.prompt))
     problem = cols_problem(spec, region.module, region.cols, keys)
     if problem is None and rd.transform is not None:
         problem = rd.transform.stale() or rd.transform.site_problem(

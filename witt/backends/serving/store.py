@@ -104,6 +104,9 @@ class Store:
 
     @staticmethod
     def take_results(path: str) -> Dict[str, Dict[str, Any]]:
+        """A results file's tensors, which is then removed. Copies: safetensors
+        hands out views of the mapped file, and one vector kept from it would
+        hold the memory of every request's."""
         from safetensors import safe_open
 
         out, j = {}, 0
@@ -112,7 +115,7 @@ class Store:
             for rid, names in index.items():
                 out[rid] = {}
                 for read_name in names:
-                    out[rid][read_name] = (f.get_tensor(f"{j}.pos"), f.get_tensor(f"{j}.data"))
+                    out[rid][read_name] = (f.get_tensor(f"{j}.pos").clone(), f.get_tensor(f"{j}.data").clone())
                     j += 1
         Path(path).unlink(missing_ok=True)
         return out

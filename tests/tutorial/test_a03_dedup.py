@@ -37,8 +37,8 @@ def test_the_shared_state_serves_every_read(fm):
     assert {(k[0], k[1]) for k in st.coverage} == {(1, "resid_post"), (3, "mlp_out")}
     x, y = witt.compute(a[-1][1].resid_post, b[0][3].mlp_out)
     c = fm.prompt("The Eiffel Tower is in the city of")
-    assert torch.allclose(x, witt.compute(c[-1][1].resid_post))
-    assert torch.allclose(y, witt.compute(c[0][3].mlp_out))
+    assert torch.allclose(x, witt.compute(c[-1][1].resid_post), atol=1e-5)
+    assert torch.allclose(y, witt.compute(c[0][3].mlp_out), atol=1e-5)      # a run of one token: rounding
 
 
 def test_different_tokens_or_patches_are_not_shared(fm):

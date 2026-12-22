@@ -17,8 +17,9 @@ and nowhere else: a reference holds an address, a value computed from hidden
 states holds its own result. For each state of a plan the executor asks
 which of the entries the plan reads are blank, and the run returns
 exactly those (``State.fetch``): a read fills only what it refers to, and of
-that only what is not kept. A state none of whose entries is blank does not
-run. An edit blanks only the entries it can change (the rectangular rule), and a
+that only what is not kept. It computes the tokens up to the last one of them
+and no further (``State.tokens_needed``). A state none of whose entries is
+blank does not run. An edit blanks only the entries it can change (the rectangular rule), and a
 clone starts with what its parent has kept: both come from the index of an
 entry. That index is worked out by the sheet
 (``sheet.Filing``); the store is given it and knows nothing else.
@@ -46,7 +47,7 @@ import functools
 import gc
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import torch
 
@@ -145,11 +146,12 @@ class Executor:
         self.store.limit = limit
 
     # -- public ------------------------------------------------------------------
-    def evaluate(self, prompts: Dict[str, Prompt], wants: Sequence[Value] = (),
-                 runs: Sequence[Run] = (), known_runs: Sequence[Run] = (),
+    def evaluate(self, prompts: Mapping[str, Prompt], wants: Sequence[Value] = (),
+                 runs: Sequence[Run] = (), known_runs: Union[Sequence[Run], Mapping[str, Run]] = (),
                  live: Optional[LiveReads] = None, differentiable: bool = True) -> Outcome:
-        """``differentiable=False`` (under ``torch.no_grad()``): nothing is kept
-        on an autograd graph, so every state can run on the forward backend."""
+        """``prompts``, ``known_runs``: looked up by id, only those the wants
+        involve. ``differentiable=False`` (under ``torch.no_grad()``): nothing is
+        kept on an autograd graph, so every state can run on the forward backend."""
         # Compiling a large sweep allocates many small, acyclic objects; cyclic
         # collection passes over them cost ~30% at thousands of variants.
         paused = gc.isenabled()
@@ -176,10 +178,11 @@ class Executor:
     # -- one call ------------------------------------------------------------------
     def _evaluate(self, prompts, wants, runs, known_runs, live, differentiable=True) -> Outcome:
         store = self.filing
-        for pid, p in prompts.items():
-            store.adopt(pid, p)
         t0 = time.perf_counter()
         p = plan(prompts, wants, runs, self.spec, known_runs, differentiable)
+        prompts = p.prompts                      # those this call involves, held while it runs
+        for pid, prompt in prompts.items():
+            store.adopt(pid, prompt)
         out = Outcome(values=[], outputs={}, plan=p, _prompts=prompts, _spec=self.spec)
         out.timings["plan"] = time.perf_counter() - t0
         grads: Dict[StateKey, Dict[CaptureKey, Capture]] = {}  # differentiable results
@@ -263,7 +266,8 @@ class Executor:
         (``_decide``). A replay continues its run's tokens; a kept sample asked
         for new reads is replayed as a prefill of its own tokens (the same
         positions; it is never resampled). In both, a latent run's fed inputs
-        come back as recorded constants."""
+        come back as recorded constants. A run for blank entries ends at the
+        last token they depend on."""
         P = len(st.prompt.input_ids)
         ids, new_tokens, fed = list(st.prompt.input_ids), st.max_new_tokens, None
         if st.extends is not None:
@@ -278,8 +282,10 @@ class Executor:
                 fed = (P, own.fed)
         ops, latent = lower_ops(st, prompts, self.spec, evaluate,
                                 feedback=bool(st.latent and new_tokens), fed=fed)
-        if st.fetch and not new_tokens and self._decide(st, ops, prompts):
-            return None
+        if st.fetch and not new_tokens:          # it runs for the blank entries alone
+            if self._decide(st, ops, prompts):
+                return None
+            ids = ids[:st.tokens_needed(len(ids), self.spec)]
         program = WireProgram(ops=ops, reads=lower_reads(st, live) + latent, spec=self.spec.to_dict())
         return BackendRequest(input_ids=ids, program=program, max_new_tokens=new_tokens,
                               sampling=st.sampling)

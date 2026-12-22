@@ -218,6 +218,17 @@ As built, the builder's choices within those (the places to push back on):
   one time, the last edit that reaches the unit as of the reference; there
   is no test that makes a stored vector stale. **[settled; as built since
   2026-11-28]**
+- **A run ends at the last token its reads depend on** (agreed 2026-12-22):
+  the rectangular rule read backwards. A unit at token T, layer L depends only
+  on units at tokens ≤ T and layers ≤ L, so the tokens after the last one read
+  are not run. Reads at the last token gain nothing. Whole runs remain for
+  attention patterns, gradients, trained edit values and monitored generations.
+  The layer side of the same rule (stop after the deepest layer read) is built
+  on the torch backend only. **[settled; built 2026-12-22]**
+- **A clone takes over only the versions it can read, and does not hold its
+  parent** (agreed 2026-12-22). Before, a loop that went on from an edited clone
+  each step kept every step's vectors and every prompt. **[settled; built
+  2026-12-22]**
 - **A clone copies the index and shares the vectors**, changing only when a
   modification is made (the designer, 2026-11-30). `Store.copy` gives the
   clone lines of its own pointing at the parent's tensors; adding tokens to

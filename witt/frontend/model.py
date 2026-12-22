@@ -17,7 +17,7 @@ import contextvars
 import operator
 import threading
 import weakref
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Union
 
 import torch
 
@@ -182,12 +182,12 @@ class Model:
         self._gens[gen.run.id] = gen
 
     @property
-    def _prompts(self) -> Dict[str, ir.Prompt]:
-        return {pid: p._ir_prompt for pid, p in list(self._live.items())}
+    def _prompts(self) -> Mapping[str, ir.Prompt]:
+        return _Held(self._live, "_ir_prompt")
 
     @property
-    def _runs(self) -> Dict[str, ir.Run]:
-        return {rid: g.run for rid, g in list(self._gens.items())}
+    def _runs(self) -> Mapping[str, ir.Run]:
+        return _Held(self._gens, "run")
 
     # -- computing -----------------------------------------------------------------
     def compute(self, *values):
@@ -222,7 +222,7 @@ class Model:
             raise RuntimeError("a monitor callback cannot compute: the model is running its "
                                "generation (iterate the monitor, or compute after run())")
         with self._lock:
-            out = self.executor.evaluate(self._prompts, wants, runs, self._runs.values(), live=live,
+            out = self.executor.evaluate(self._prompts, wants, runs, self._runs, live=live,
                                          differentiable=torch.is_grad_enabled())
         self.last = out                  # the plan and timings of the most recent compute
         return out
@@ -327,6 +327,24 @@ class Model:
         s = self.spec
         return (f"Model({self.path!r}, {s.n_layers} layers, d={s.hidden_size}, "
                 f"engine={type(self.engine).__name__})")
+
+
+class _Held(Mapping):
+    """The prompts (or generations) somebody holds, by id, as the IR sees them.
+    Each is looked up when it is asked for: a look at one prompt costs the same
+    whether one or many thousand are alive."""
+
+    def __init__(self, refs: "weakref.WeakValueDictionary[str, Any]", attr: str):
+        self._refs, self._attr = refs, attr
+
+    def __getitem__(self, key: str):
+        return getattr(self._refs[key], self._attr)
+
+    def __iter__(self):
+        return iter(list(self._refs.keys()))
+
+    def __len__(self) -> int:
+        return len(self._refs)
 
 
 #: Sites a gradient cannot be taken at, and why.

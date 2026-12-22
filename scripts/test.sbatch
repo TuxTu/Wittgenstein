@@ -10,7 +10,7 @@
 # The model comes from WITT_TEST_MODEL, model-specific engine args from
 # WITT_ENGINE_ARGS (JSON); scripts/test_families.sh sets both per family.
 # WITT_SRC=$(scripts/snapshot.sh) runs the committed code, not the live tree.
-#SBATCH -A berzelius-2026-167
+# The jobs are charged to your default Slurm account; SBATCH_ACCOUNT=... names another.
 #SBATCH -t 01:00:00
 #SBATCH -J witt-test
 #SBATCH -o logs/%x-%j.out

@@ -93,6 +93,19 @@ tutorial/       the course: assignments, assign.py (start / check / selftest), r
 Adding an edit, a read reduction, a site, a model family or a serving engine:
 [docs/framework-design.md §8](docs/framework-design.md#8-extending).
 
+## Install
+
+From a clone of this repository:
+
+```bash
+pip install -e .
+```
+
+That is all the PyTorch engine needs (`witt.load(model, engine="torch")`), on a
+GPU or the CPU. For a serving engine, install this package in the environment
+that has SGLang or vLLM; the versions it is tested with are under
+[Status](#status).
+
 ## Setup on Berzelius
 
 SGLang ≥ 0.5.12 ships only glibc-2.34 wheels and Berzelius runs glibc 2.28, so
@@ -103,8 +116,8 @@ picks the image and venv in every script.
 ```bash
 cd witt-engine
 # 1. The image (13 GB). Keep Apptainer's cache out of $HOME (20 GiB quota).
-export APPTAINER_CACHEDIR=/proj/assert-berzelius/users/x_tuhan/.cache/apptainer/cache
-export APPTAINER_TMPDIR=/proj/assert-berzelius/users/x_tuhan/.cache/apptainer/tmp
+export APPTAINER_CACHEDIR=/proj/<project>/users/$USER/.cache/apptainer/cache
+export APPTAINER_TMPDIR=/proj/<project>/users/$USER/.cache/apptainer/tmp
 mkdir -p containers "$APPTAINER_CACHEDIR" "$APPTAINER_TMPDIR"
 apptainer pull --disable-cache containers/sglang-v0.5.22.sif docker://lmsysorg/sglang:v0.5.22
 apptainer pull --disable-cache containers/vllm-v0.32.0.sif docker://vllm/vllm-openai:v0.32.0
@@ -126,6 +139,7 @@ HF_HUB_OFFLINE=0 witt_python -c "from huggingface_hub import snapshot_download a
 
 ```bash
 witt_python scripts/make_tiny.py           # one ~80M-parameter checkpoint per architecture family
+scripts/cpu_families.sh                    # the CPU suite per family, one CPU job each
 scripts/test_families.sh                   # the full suite per family, one MIG job each
 WITT_SERVING=vllm scripts/test_families.sh # the same on vLLM
 export WITT_SRC=$(scripts/snapshot.sh)     # jobs run this commit, not the live tree
@@ -133,8 +147,10 @@ sbatch -q devel --gpus=1 scripts/test.sbatch                       # Qwen3-0.6B 
 WITT_MODELS="models/tiny/qwen3 Qwen/Qwen3-0.6B" sbatch -q devel --gpus=1 scripts/test_matrix.sbatch
 sbatch --gpus=2 scripts/test_tp.sbatch                             # tensor parallelism
 sbatch -q devel --gpus=1 scripts/bench.sbatch                      # workload benchmarks
-CUDA_VISIBLE_DEVICES= WITT_TEST_MODEL=models/tiny/qwen3 witt_python -m pytest tests/   # CPU, login node
 ```
+
+Jobs are charged to your default Slurm account; `SBATCH_ACCOUNT=...` names another.
+Another GPU for the family suites: `SBATCH_ARGS="-q devel --gpus=1" scripts/test_families.sh`.
 
 A GPU job runs the whole suite on the torch engine and the serving engine's
 default configuration, the frontend suite on the serving engine, and the

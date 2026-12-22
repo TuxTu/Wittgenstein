@@ -219,6 +219,7 @@ def plain(fm, ref, monkeypatch) -> torch.Tensor:
     with monkeypatch.context() as m:
         m.setattr("witt.compile.resolve", lambda ops: ops)
         m.setattr(Executor, "_decide", lambda self, st, ops, prompts: False)
+        m.setattr("witt.compile.State.tokens_needed", lambda self, n, spec: n)      # and every token run
         return Executor(fm.spec, fm.engine, fm.engine).evaluate(fm._prompts, [ref._node]).values[0]
 
 
@@ -371,8 +372,13 @@ def test_a_loop_of_edits_lowers_each_record_once(fm, monkeypatch):
     last = p[-1][-1].resid_post
     assert torch.allclose(last.cpu(), plain(fm, last, monkeypatch), atol=1e-4, rtol=1e-4)
     assert torch.equal(earlier.cpu(), first)             # the earlier state is as it was
-    old = p.clone()
-    assert torch.allclose(old[-1][-1].resid_post.cpu(), last.cpu(), atol=1e-5)   # a clone: lowered whole, once
+    old = p.clone()                                      # a clone goes on from what its parent lowered
+    assert torch.allclose(old[-1][-1].resid_post.cpu(), last.cpu(), atol=1e-5)
+    del calls[:]
+    old[-1][L].resid_post -= values[0]
+    branch = old[-1][-1].resid_post
+    got = branch.cpu()
+    assert len(calls) == 1 and torch.allclose(got, plain(fm, branch, monkeypatch), atol=1e-4, rtol=1e-4)
     p[-1][L].resid_post += values[0]
     values[35].add_(1.0)                                 # a value of an earlier record, changed in place
     with pytest.raises(witt.WittError, match="modified in place"):

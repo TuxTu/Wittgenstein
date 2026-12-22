@@ -1,20 +1,20 @@
 #!/bin/bash
-# The CPU suites on every tiny family, on a login node, from a copy of the
-# working tree (uncommitted changes included), so editing while it runs is safe.
+# The CPU suites on every tiny family, side by side: one task of a Slurm array
+# each (scripts/test_cpu.sbatch). A login node is not for test suites.
+#
 #   scripts/cpu_families.sh [family ...]        # default: every checkpoint made
-set -uo pipefail
+#   SBATCH_ARGS="-p <partition> -c 8" scripts/cpu_families.sh
+#
+# The jobs run a snapshot of the committed code (scripts/snapshot.sh).
+#
+# Logs: logs/witt-cpu-<job id>-<task>.out, the last line of each the result.
+set -euo pipefail
 cd "$(dirname "$0")/.."
-root=$PWD
-copy=$(mktemp -d "${TMPDIR:-/tmp}/witt-cpu.XXXXXX")
-trap 'rm -rf "$copy"' EXIT
-cp -r witt tests examples "$copy/"
-source scripts/env.sh
-# A thread per core (torch's default) makes tiny models crawl on a shared login node.
-export CUDA_VISIBLE_DEVICES= PYTHONSAFEPATH=1 PYTHONPATH="$copy" OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
+SBATCH_ARGS=${SBATCH_ARGS:--p berzelius-cpu -c 8}
+export WITT_SRC=${WITT_SRC:-$(scripts/snapshot.sh)}
 families=("$@")
 [ ${#families[@]} -gt 0 ] || families=($(ls models/tiny | grep -v '\.json$'))
-for f in "${families[@]}"; do
-    out=$(WITT_TEST_MODEL="$root/models/tiny/$f" witt_python -m pytest -q -p no:cacheprovider \
-          "$copy/tests" 2>&1 | grep -E "^FAILED|^ERROR|passed|failed|error" | tail -5 | tr '\n' ' ')
-    echo "$f: $out"
-done
+export WITT_FAMILIES="${families[*]}"
+export WITT_NODE=${WITT_NODE:-$(command -v node || true)}   # the tests of the Node.js interface need it
+# shellcheck disable=SC2086
+sbatch $SBATCH_ARGS --array="0-$((${#families[@]} - 1))" scripts/test_cpu.sbatch

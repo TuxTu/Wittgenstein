@@ -190,6 +190,10 @@ store. The rules:
 * **A read keeps exactly what it refers to.** `p[:3][1].resid_post` keeps three
   vectors. There is no read-ahead: a loop over layers runs the prompt once a
   layer, so read them together when you want them all.
+* **A run stops at the last token it is read at.** A hidden state depends on
+  the tokens up to its own and on no later one, so `p[:3][1].resid_post` runs
+  three tokens however long the prompt is. (The whole prompt runs for an
+  attention pattern, for gradients, and while a generation is monitored.)
 * **A read computes only what is blank.** After the read above,
   `p[2:4][1].resid_post` finds token 2 kept and asks the model for token 3
   alone. If nothing it refers to is blank, the model does not run.
@@ -203,8 +207,10 @@ store. The rules:
   reaches the tokens ≥ T at the layers ≥ L and nothing else, so after it the
   earlier tokens and the lower layers are still kept (§3).
 * **What is kept belongs to its prompt.** A clone starts with what its
-  parent has kept: it gets a copy of the index, pointing at the same vectors,
-  and from then on each adds to its own. The same text made into a prompt
+  parent has kept of the state it was made from: it gets a copy of the index,
+  pointing at the same vectors, and from then on each adds to its own. It does
+  not hold its parent, so a search that goes on from an edited clone each step
+  keeps the newest one alone. The same text made into a prompt
   again is another prompt, with nothing kept: clone a prompt to branch from it.
 * **It is bounded.** `witt.load(..., cache_bytes=...)` is the store's limit
   (4 GB by default); over it, the least recently used entries go first and are

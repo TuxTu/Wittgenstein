@@ -2,7 +2,6 @@
 # The workload benchmarks on a serving engine (WITT_SERVING) and the torch
 # engine (scripts/bench_workloads.py):
 #   WITT_SRC=$(scripts/snapshot.sh) sbatch -q devel --gpus=1 scripts/bench.sbatch [model]
-#SBATCH -A berzelius-2026-167
 #SBATCH -t 01:00:00
 #SBATCH -J witt-bench
 #SBATCH -o logs/%x-%j.out

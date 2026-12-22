@@ -76,6 +76,8 @@ class ModelSpec:
     ``head_dim`` is the per-head width of attn_z (the value head dim under MLA).
     ``moe_layers`` have a router and no dense MLP; ``attn_layers`` (None: all)
     have softmax attention, the rest a linear-attention or state-space mixer.
+    ``rope_by_length``: the rotary frequencies depend on how long the input is
+    (dynamic NTK, LongRoPE), so a shorter input changes every position.
     """
 
     n_layers: int
@@ -88,6 +90,7 @@ class ModelSpec:
     moe_layers: Tuple[int, ...] = ()
     attn_layers: Optional[Tuple[int, ...]] = None
     vocab_size: int = 0
+    rope_by_length: bool = False
 
     @classmethod
     def from_hf_config(cls, cfg, name: str = "") -> "ModelSpec":
@@ -110,6 +113,7 @@ class ModelSpec:
             moe_layers=_moe_layers(cfg, n) if n_experts else (),
             attn_layers=_attn_layers(cfg, n),
             vocab_size=getattr(cfg, "vocab_size", 0) or 0,
+            rope_by_length=_rope_by_length(cfg),
         )
 
     def feature_dim(self, module: str, keys: Optional[int] = None) -> Optional[int]:
@@ -171,6 +175,7 @@ class ModelSpec:
             moe_layers=list(self.moe_layers),
             attn_layers=None if self.attn_layers is None else list(self.attn_layers),
             vocab_size=self.vocab_size,
+            rope_by_length=self.rope_by_length,
         )
 
 
@@ -195,6 +200,13 @@ def _attn_layers(cfg, n: int) -> Optional[Tuple[int, ...]]:
         return None
     softmax = tuple(l for l, t in enumerate(types[:n]) if "attention" in t and "linear" not in t)
     return None if len(softmax) == n else softmax
+
+
+def _rope_by_length(cfg) -> bool:
+    # transformers 5 names it rope_parameters (one per layer type on some models), 4 rope_scaling.
+    rope = getattr(cfg, "rope_parameters", None) or getattr(cfg, "rope_scaling", None) or {}
+    kinds = [rope, *(v for v in rope.values() if isinstance(v, dict))]
+    return any((k.get("rope_type") or k.get("type")) in ("dynamic", "longrope", "su") for k in kinds)
 
 
 def check_site(spec: ModelSpec, layer: int, module: str) -> None:

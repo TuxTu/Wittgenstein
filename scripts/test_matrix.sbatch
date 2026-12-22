@@ -4,7 +4,6 @@
 # Per-model engine args come from scripts/test_families.sh's table when the model
 # is a tiny family checkpoint. Prefix WITT_SRC=$(scripts/snapshot.sh) to run the
 # committed code.
-#SBATCH -A berzelius-2026-167
 #SBATCH -t 01:00:00
 #SBATCH -J witt-matrix
 #SBATCH -o logs/%x-%j.out

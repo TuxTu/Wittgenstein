@@ -51,8 +51,8 @@ index 9159e31..2df05eb 100644
              if paused:
                  gc.enable()
  
-+    def plan(self, prompts: Dict[str, Prompt], wants: Sequence[Value] = (),
-+             runs: Sequence[Run] = (), known_runs: Sequence[Run] = (),
++    def plan(self, prompts: Mapping[str, Prompt], wants: Sequence[Value] = (),
++             runs: Sequence[Run] = (), known_runs: Union[Sequence[Run], Mapping[str, Run]] = (),
 +             differentiable: bool = True) -> Plan:
 +        """The plan ``evaluate`` runs for these inputs, validated; nothing runs
 +        and nothing kept changes (a dry run)."""
@@ -61,15 +61,15 @@ index 9159e31..2df05eb 100644
      def adopt(self, pid: str, p: Prompt) -> None:
          """Track a prompt from its making (``Filing.adopt``)."""
          self.filing.adopt(pid, p)
-@@ -172,7 +179,7 @@ class Executor:
-         for pid, p in prompts.items():
-             store.adopt(pid, p)
+@@ -179,7 +186,7 @@ class Executor:
+     def _evaluate(self, prompts, wants, runs, known_runs, live, differentiable=True) -> Outcome:
+         store = self.filing
          t0 = time.perf_counter()
 -        p = plan(prompts, wants, runs, self.spec, known_runs, differentiable)
 +        p = self.plan(prompts, wants, runs, known_runs, differentiable)
-         out = Outcome(values=[], outputs={}, plan=p, _prompts=prompts, _spec=self.spec)
-         out.timings["plan"] = time.perf_counter() - t0
-         grads: Dict[StateKey, Dict[CaptureKey, Capture]] = {}  # differentiable results
+         prompts = p.prompts                      # those this call involves, held while it runs
+         for pid, prompt in prompts.items():
+             store.adopt(pid, prompt)
 diff --git a/witt/frontend/model.py b/witt/frontend/model.py
 index 1fef40e..29fdbcd 100644
 --- a/witt/frontend/model.py
@@ -109,7 +109,7 @@ index 1fef40e..29fdbcd 100644
 +    def _inputs(self, wants=(), runs=()):
 +        """A plan's inputs, in the executor's order: the live prompts, the values
 +        wanted, the generations to sample, and every named generation."""
-+        return self._prompts, wants, runs, self._runs.values()
++        return self._prompts, wants, runs, self._runs
 +
      def _evaluate(self, wants=(), runs=(), live=None):
          """One plan on the executor, one at a time."""
@@ -117,7 +117,7 @@ index 1fef40e..29fdbcd 100644
              raise RuntimeError("a monitor callback cannot compute: the model is running its "
                                 "generation (iterate the monitor, or compute after run())")
          with self._lock:
--            out = self.executor.evaluate(self._prompts, wants, runs, self._runs.values(), live=live,
+-            out = self.executor.evaluate(self._prompts, wants, runs, self._runs, live=live,
 +            out = self.executor.evaluate(*self._inputs(wants, runs), live=live,
                                           differentiable=torch.is_grad_enabled())
          self.last = out                  # the plan and timings of the most recent compute

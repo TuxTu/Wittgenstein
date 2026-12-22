@@ -180,12 +180,15 @@ class Prompt(Root):
     def clone(self) -> "Prompt":
         """A new prompt with this one's tokens and its edits so far: a branch to
         edit further without touching this one (a sweep's variants, a
-        corrupted run to patch into). Edit values keep reading what they read."""
+        corrupted run to patch into). Edit values keep reading what they read.
+        The clone does not hold this prompt: a search that goes on from the
+        newest clone keeps that one alone."""
         q = Prompt(self._model, self.token_ids, self._text)
         for patch in self._ir_prompt.patches:
             q._ir_prompt.patches.append(
                 dataclasses.replace(patch, region=dataclasses.replace(patch.region, prompt=q.id)))
-        q._keep = [*self._keep, self]             # its patches may read this prompt's states
+        q._keep = list(self._keep)                # what its edits' values read, this prompt too if they do
+        q._ir_prompt.lowered = self._ir_prompt.lowered           # the same edits, translated once
         self._model.executor.copy(self._ir_prompt, q._ir_prompt)   # what is kept: the same vectors
         return q
 

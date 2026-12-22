@@ -1,4 +1,5 @@
 """The scheduler runtime's hot path, on CPU tensors, against naive references."""
+import os
 import random
 
 import pytest
@@ -270,6 +271,18 @@ def test_store_bundles_and_step_results_round_trip(tmp_path):
         for k, (pos, data) in results[rid].items():
             assert torch.equal(got[rid][k][0], pos) and torch.equal(got[rid][k][1], data)
     assert not (tmp_path / "results" / "step1.safetensors").exists()
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/maps"), reason="reads /proc/self/maps")
+def test_a_kept_result_does_not_hold_the_results_file(tmp_path):
+    """One request's vectors, kept, must not hold the memory of every request
+    that shared the file: the store's size limit counts the vectors alone."""
+    from witt.backends.serving.store import Store
+    results = {f"witt-b.{i}": {"x": (torch.arange(64), torch.randn(64, 256))} for i in range(8)}
+    path = Store(tmp_path).put_results("held", results)
+    kept = Store.take_results(path)["witt-b.3"]["x"]
+    assert path not in open("/proc/self/maps").read()              # nothing maps the removed file
+    assert torch.equal(kept[1], results["witt-b.3"]["x"][1]) and torch.equal(kept[0], torch.arange(64))
 
 
 def test_inline_results_round_trip_through_pickle():

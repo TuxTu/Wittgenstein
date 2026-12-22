@@ -23,6 +23,19 @@ def test_dense_model_has_every_site_but_the_router():
     assert "dense MLP" in s.missing(2, "router_logits")
 
 
+def test_rotary_frequencies_that_depend_on_the_length_are_noticed():
+    """There a shorter input is another input: a run is never cut."""
+    from types import SimpleNamespace as Config
+    from witt.core.sites import _rope_by_length
+    assert not spec_of("Qwen3Config").rope_by_length and not spec_of("Gemma3TextConfig").rope_by_length
+    assert _rope_by_length(Config(rope_parameters={"rope_type": "dynamic", "factor": 2.0}))
+    assert _rope_by_length(Config(rope_scaling={"type": "longrope"}))                  # transformers 4
+    assert _rope_by_length(Config(rope_parameters={"full_attention": {"rope_type": "dynamic"},
+                                                   "sliding_attention": {"rope_type": "default"}}))
+    assert not _rope_by_length(Config(rope_parameters={"rope_type": "linear", "factor": 8.0}))
+    assert not _rope_by_length(Config(rope_scaling=None)) and not _rope_by_length(Config())
+
+
 def test_moe_layers_follow_each_family_convention():
     assert spec_of("MixtralConfig", num_local_experts=8).moe_layers == tuple(range(6))
     assert spec_of("Qwen2MoeConfig", num_experts=8, decoder_sparse_step=2).moe_layers == (1, 3, 5)

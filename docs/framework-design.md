@@ -172,9 +172,16 @@ Where hidden states are kept, and how an edit affects what is kept
   read finds what an earlier read of the same unit kept, whichever reference
   asks; an edit blanks only its rectangle, and a reference made before it
   still finds what it showed. A clone starts with a copy of its parent's
-  index, pointing at the same vectors (`Store.copy`).
+  index, the versions its state can read, pointing at the same vectors
+  (`Filing.copy`).
 * **A read fills only what it refers to**, and of that only what is blank
   (`Filing.blank` → `State.fetch` → the wire reads). There is no read-ahead.
+* **A run for blank entries ends at the last token they depend on**
+  (`State.tokens_needed`): the rectangular rule read backwards, since a unit at
+  token T depends on the tokens ≤ T alone. Runs whose results are not filed (on
+  an autograd graph, with a trained edit value, monitored) stay whole.
+* **A call costs nothing for the prompts it does not involve**: the compiler
+  looks prompts up by id (`Model._prompts` is a view of the live ones).
 * **Lifetime and size.** Entries go with their prompt (`Filing.forget` →
   `Store.drop`; a vector a clone also points at goes with the last of them),
   and by least recent use over `cache_bytes`. Not kept at all: what a differentiable

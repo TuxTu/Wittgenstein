@@ -187,6 +187,10 @@ each. The executor also reads results back into the frontend's shapes
   filed by the rectangular rule (`witt/sheet.py`), so an edit blanks only the
   tokens at and after its first token, at its layer and above, and a clone
   finds what its prompt kept;
+* a state that runs for blank entries is sent only the input tokens they depend
+  on, up to the last one read (`State.tokens_needed`); all of them for an
+  attention pattern (as wide as the run) and on a model whose rotary
+  frequencies depend on the input's length (`ModelSpec.rope_by_length`);
 * an entry a `set` decides is filed without a run (`resolve.decided`);
 * a named generation runs once; new reads of it later are served by replaying
   its own tokens as a prefill, which computes the same positions;

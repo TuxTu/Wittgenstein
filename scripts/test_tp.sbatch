@@ -1,7 +1,6 @@
 #!/bin/bash
 # Tensor parallelism: the plugin across two GPUs against single-GPU references.
 #   WITT_SRC=$(scripts/snapshot.sh) sbatch --gpus=2 scripts/test_tp.sbatch
-#SBATCH -A berzelius-2026-167
 #SBATCH -t 00:50:00
 #SBATCH -J witt-tp
 #SBATCH -o logs/%x-%j.out

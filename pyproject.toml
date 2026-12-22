@@ -7,7 +7,8 @@ name = "wittgenstein"
 version = "0.1.0"
 description = "Read, edit and differentiate the hidden states of language models, at engine speed"
 requires-python = ">=3.10"
-dependencies = ["torch"]
+# What engine="torch" needs (accelerate: device="auto"). A serving engine comes on top.
+dependencies = ["torch", "transformers>=4.57", "safetensors", "accelerate", "numpy"]
 
 [project.scripts]
 witt = "witt.cli:main"

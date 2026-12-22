@@ -9,7 +9,7 @@ the index out (``witt.sheet``).
     blank(label, ck, tokens)            which of them are not kept
     fill(label, ck, tokens, vectors)    keep them
     read(label, ck, tokens)             the vectors, from what is kept
-    copy(src, dst, upto)                dst gets src's index; the vectors are shared
+    copy(src, dst, wanted)              dst gets src's index, the lines wanted; the vectors are shared
     drop(number)                        everything kept under a number goes
 
 **The index** is a position, then a time: whose tables (a number: every prompt
@@ -45,7 +45,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 
@@ -327,13 +327,13 @@ class Store:
         return out
 
     # -- one index from another ------------------------------------------------------------
-    def copy(self, src: int, dst: int, upto: int) -> None:
-        """Give ``dst`` the index ``src`` has, for the times up to ``upto``:
-        lines of its own, pointing at the same vectors. Nothing is copied but
-        the index; what ``dst`` already has stays."""
+    def copy(self, src: int, dst: int, wanted: Callable[[CaptureKey, int], bool]) -> None:
+        """Give ``dst`` the index ``src`` has, for the versions ``wanted(ck,
+        time)``: lines of its own, pointing at the same vectors. Nothing is
+        copied but the index; what ``dst`` already has stays."""
         blocks, used = self._blocks, self._used
         for _, ck, time in list(self._owned.get(src, ())):
-            if time > upto:
+            if not wanted(ck, time):
                 continue
             t = blocks.get((dst, ck))
             if t is None:

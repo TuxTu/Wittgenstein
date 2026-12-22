@@ -419,7 +419,7 @@ spec, so one suite runs on every architecture.
   * tensor parallelism across two GPUs (sharded sites, logits, lens, steering).
 * **CPU-runnable tests** (compiler, frontend, torch backend against the oracle,
   methods, runtime kernels against naive references, the no-silent-skip guard):
-  `scripts/cpu_families.sh` runs them on every family on a login node.
+  `scripts/cpu_families.sh` runs them on every family, a CPU job each.
 
 **Random-weight checkpoints.** `scripts/make_tiny.py` writes one checkpoint per
 family. These are about 80M parameters each, with the real layer structure and

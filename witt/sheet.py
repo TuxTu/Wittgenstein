@@ -49,8 +49,11 @@ produced are kept here, not in the store. At the tokens of the prompt it
 started from it has the prompt's own index: those vectors are the same ones.
 
 **A clone** starts with a copy of its parent's index, pointing at the same
-vectors (``Filing.copy``); from then on each adds to its own, and nothing one
-does changes what the other has.
+vectors, as far as it can ask for them (``Filing.copy``): at each layer, the
+versions of the state it was made from. An older version belongs to a state
+only a reference made on the parent can name, and stays the parent's alone.
+From then on each adds to its own, and nothing one does changes what the other
+has.
 """
 from __future__ import annotations
 
@@ -273,12 +276,23 @@ class Filing:
             self.store.drop(sheet.number)
 
     def copy(self, src: Prompt, dst: Prompt) -> None:
-        """A clone starts with its parent's index: every version the parent
-        has kept of the edits the clone took over, pointing at the same
-        vectors. Nothing is computed or copied; from here on each adds to its
-        own index, and a vector goes when the last index pointing at it does."""
-        if src.sheet is not None:
-            self.store.copy(src.sheet.number, sheet_of(dst).number, len(dst.patches))
+        """A clone starts with its parent's index, as far as it can read it:
+        at each layer the versions of the state it was made from, pointing at
+        the same vectors. Its own references start at that state, and a later
+        edit of its own only takes units away from these versions, so it can
+        never ask for an older one. Nothing is computed or copied; from here on
+        each adds to its own index, and a vector goes when the last index
+        pointing at it does."""
+        sheet, now, times = src.sheet, len(dst.patches), {}
+        if sheet is None:
+            return
+
+        def readable(ck: CaptureKey, time: int) -> bool:
+            if ck.layer not in times:
+                times[ck.layer] = {t for _, t in sheet.filed(now, ck.layer, self._prompts, self.spec)}
+            return time in times[ck.layer]
+
+        self.store.copy(sheet.number, sheet_of(dst).number, readable)
 
     # -- what a generation produced ------------------------------------------------------
     def sample(self, p: Prompt, key: StateKey) -> Optional[Sample]:
