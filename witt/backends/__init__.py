@@ -48,25 +48,42 @@ class OnDemand:
 
 
 def default_device() -> str:
-    """A CUDA device if one can be used, else the CPU. A login node may see GPUs
-    it is not allowed to compute on, so a device is tried, not just counted."""
+    """A CUDA device if one can be used, else an Apple GPU (``"mps"``), else the
+    CPU. A login node may see GPUs it is not allowed to compute on, so a device
+    is tried, not just counted."""
     import warnings
 
     import torch
-    if not torch.cuda.is_available():
-        return "cpu"
-    try:
-        torch.zeros(1, device="cuda")
-        return "cuda"
-    except Exception:  # noqa: BLE001 — any CUDA failure means: not here
-        warnings.warn("CUDA devices are visible but cannot be used here; running on the CPU "
-                      "(pass device= to choose)")
-        return "cpu"
+    for device, what, there in (("cuda", "CUDA devices are", torch.cuda.is_available()),
+                                ("mps", "an Apple GPU is", torch.backends.mps.is_available())):
+        if not there:
+            continue
+        try:
+            torch.zeros(1, device=device)
+            return device
+        except Exception:  # noqa: BLE001 — any failure means: not here
+            warnings.warn(f"{what} visible but cannot be used here; running on the CPU "
+                          "(pass device= to choose)")
+    return "cpu"
+
+
+def default_dtype(device: str, engine="torch"):
+    """float32 on the CPU (exact, and faster there than bfloat16), bfloat16 on a
+    GPU. Apple GPUs have it since macOS 14: before that, float16."""
+    import torch
+    if str(device) == "cpu" and engine == "torch":
+        return torch.float32
+    if str(device).startswith("mps"):
+        try:
+            torch.ones(1, dtype=torch.bfloat16, device=device).add_(1)
+        except Exception:  # noqa: BLE001 — not on this system
+            return torch.float16
+    return torch.bfloat16
 
 
 def open_backends(path: str, *, engine="torch", dtype, device: str, engine_args=None,
                   grad_device=None, grad_dtype=None, release_during_grad=(), graph_sites=None,
-                  grad_checkpoint="auto"):
+                  grad_checkpoint="auto", trust_remote_code=False):
     """The two backends of a model: (forward, grad). ``forward`` runs forward
     passes and generation: the torch backend, a serving engine, or an existing
     backend given as ``engine`` (its weights are shared). ``grad`` computes
@@ -77,9 +94,10 @@ def open_backends(path: str, *, engine="torch", dtype, device: str, engine_args=
 
     def torch_backend(dev, dt=dtype):
         from .torch import TorchBackend
-        if dev == "auto":                         # spread over every visible GPU
-            return TorchBackend(path, dtype=dt, device_map="auto", checkpoint=grad_checkpoint)
-        return TorchBackend(path, dtype=dt, device=dev, checkpoint=grad_checkpoint)
+        where = (dict(device_map="auto") if dev == "auto"      # spread over every visible GPU
+                 else dict(device=dev))
+        return TorchBackend(path, dtype=dt, checkpoint=grad_checkpoint,
+                            trust_remote_code=trust_remote_code, **where)
 
     def later():
         return torch_backend(grad_device or device, grad_dtype or dtype)
@@ -93,6 +111,8 @@ def open_backends(path: str, *, engine="torch", dtype, device: str, engine_args=
     if engine in SERVING:
         Serving = serving_engine(engine)
         args = dict(engine_args or {}, graph_sites=graph_sites)
+        if trust_remote_code:
+            args["trust_remote_code"] = True
         if release_during_grad:
             args = {**Serving.MEMORY_SAVER, **args}
         name = {torch.bfloat16: "bfloat16", torch.float16: "float16"}.get(dtype, "auto")

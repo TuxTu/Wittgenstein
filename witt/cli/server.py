@@ -5,7 +5,7 @@ one JSON object a line.
 
     requests                                    events
     {"op": "run", "id", "mode", "text",         {"t": "ready", ...}     the model is loaded
-     "width", "force"}                          {"t": "fatal", "error"} it could not be
+     "width", "force", "new"}                   {"t": "fatal", "error"} it could not be
     {"op": "complete", "id", "text"}            {"t": "more", "id"}     the source is unfinished
     {"op": "list", "id", "what"}                {"t": "start", "id"}    the command runs
     {"op": "interrupt"}                         {"t": "out", "s", "err"}
@@ -13,6 +13,9 @@ one JSON object a line.
     {"op": "exit"}                              {"t": "input"}          the command reads a line
                                                 {"t": "done", "id", "quit", "prompts", "stored"}
                                                 {"t": "completions", "id", "start", "items"}
+
+``mode``: "command", "instruct" or "chat"; ``new``: the message starts a
+conversation (CHAT mode was entered anew).
 
 Everything the process prints (``sys.stdout``, ``sys.stderr``) becomes ``out``
 events, in order with the others. What is written to the file descriptors
@@ -212,11 +215,16 @@ def serve(load: Callable[[], object], channel: Optional[Channel] = None) -> int:
         def run(request: dict) -> dict:
             text, done = request.get("text", ""), {"t": "done", "id": request.get("id"), "quit": False}
             width[0] = max(int(request.get("width") or 80), 2)
-            if request.get("mode") == "instruct":
+            if request.get("mode") in ("instruct", "chat"):
                 channel.send({"t": "start", "id": done["id"]})
                 try:
-                    session.inspect(session.add_prompt(text))
-                    done["stored"] = len(session.prompts) - 1
+                    if request["mode"] == "instruct":
+                        session.inspect(session.add_prompt(text))
+                        done["stored"] = len(session.prompts) - 1
+                    else:
+                        if request.get("new"):
+                            session.end_chat()
+                        session.reply(text)
                 except Exception as exc:
                     print(f"[!] Error processing prompt: {exc}", file=sys.stderr)
                 return done
@@ -237,7 +245,7 @@ def serve(load: Callable[[], object], channel: Optional[Channel] = None) -> int:
                 for i, p in enumerate(session.prompts):
                     print(f"prompts[{i}]  {len(p.token_ids)} tokens  {p.text!r}")
                 if not session.prompts:
-                    print("No prompts yet: type one in INSTRUCT mode.")
+                    print("No prompts yet: type one in INSTRUCT or CHAT mode.")
             else:
                 names = {k: v for k, v in session.variables.items()
                          if k not in ("m", "model", "tokenizer") and not callable(v)

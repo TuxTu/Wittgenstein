@@ -9,7 +9,12 @@ python -m witt MODEL --engine sglang      # torch (default), sglang or vllm
 python -m witt MODEL --screen             # the full-screen interface (below)
 python -m witt MODEL --tui                # the Node.js interface (below)
 python -m witt MODEL --vim                # vim keys in the input (below)
+python -m witt MODEL --chat               # start in CHAT mode (or --instruct)
 ```
+
+The model runs on a CUDA GPU if there is one, else on an Apple GPU, else on the
+CPU; `--device` chooses. `--trust-remote-code` runs the Python code a checkpoint
+brings along for its model: only for one you trust.
 
 It works like the Python prompt: in the terminal as it is, so output stays in
 the terminal's own scrollback and selecting, copying and scrolling are the
@@ -17,14 +22,15 @@ terminal's. It needs nothing beyond the Python standard library, and is written
 for Linux, macOS and Windows 10 or later (any terminal that understands escape
 sequences). The Windows code has not been run yet.
 
-## Two modes
+## Three modes
 
-**ESC** switches between them.
+**ESC** goes from one to the next.
 
 | mode | prompt | what a line is |
 |---|---|---|
 | COMMAND | `>>>` | Python, in a namespace that holds the model and the stored prompts |
 | INSTRUCT | `>` | a text: stored as a prompt in `prompts`, and shown token by token |
+| CHAT | `chat>` | a message: the model's answer is printed as it is generated |
 
 ```
 > The capital of Australia is
@@ -36,6 +42,26 @@ tensor(19.7644)
 >>> p[3][2].resid_post = prompts[1][3][2].resid_post
 >>> generate(p, 8)
 ```
+
+In CHAT mode the messages are one conversation, until the mode is left. It is
+stored too, as one entry of `prompts`: a `witt.Chat`, with every message's
+tokens, whose states can be read and edited like any prompt's:
+
+```
+chat> What is the capital of Australia?
+Canberra.
+chat> And of Peru?
+Lima.
+>>> c = prompts[-1]
+>>> c[c.assistant[0]][20].resid_post.shape      # the first answer, layer 20
+torch.Size([4, 1024])
+>>> c[c.user[1]][20].resid_post += v            # steer the second question ...
+>>> generate(c.add_user("Are you sure?"), 200)  # ... and go on from there
+```
+
+An answer ends where the model ends it, or after 2048 tokens
+(`env.answer_tokens = 500` sets another limit; a note says that it was cut).
+Ctrl+C stops it: the conversation is then as it was before that message.
 
 A `·` marks the first cell of each token; a token that does not fit on a row
 moves to the next one. A token that is a line break has its marker at the end
@@ -51,9 +77,9 @@ debugger, and Ctrl+C interrupts it.
 |---|---|
 | `m`, `model` | the loaded `witt.Model` |
 | `tokenizer` | its tokenizer |
-| `prompts` | the prompts stored from INSTRUCT mode (`prompts.last`) |
+| `prompts` | the prompts stored from INSTRUCT mode and the conversations of CHAT mode (`prompts.last`) |
 | `inspect(x)` | show the tokens of a prompt, a generation, a text, or a list of them |
-| `generate(p, n=32)` | the prompt's text and `n` more tokens, with the prompt's edits |
+| `generate(p, n=32)` | the text of a prompt (or a text) and up to `n` more tokens (it ends where the model ends it), with the prompt's edits |
 | `last()` | the most recent prompt |
 | `help`, `struct` | the help text (`help(x)` is Python's); the model's structure |
 | `witt`, `torch` | the libraries |
@@ -65,10 +91,10 @@ debugger, and Ctrl+C interrupts it.
 
 | key | action |
 |---|---|
-| ESC | switch modes (the line being typed is dropped) |
-| Enter | run the command / store the prompt |
+| ESC | the next mode: COMMAND, INSTRUCT, CHAT (the line being typed is dropped) |
+| Enter | run the command / store the prompt / send the message |
 | Alt+Enter | a line break inside the input |
-| Tab | complete a name or an attribute: `p[-1][3].res` + Tab gives `resid_` and lists `resid_mid resid_post resid_pre`. At the start of a line, and in INSTRUCT mode, four spaces |
+| Tab | complete a name or an attribute: `p[-1][3].res` + Tab gives `resid_` and lists `resid_mid resid_post resid_pre`. At the start of a line, and in the other modes, four spaces |
 | Up, Down | history (per mode, kept between sessions); inside a multi-line input, move between its lines |
 | Left, Right, Home, End, Ctrl+Left/Right | move the cursor |
 | Backspace, Delete, Ctrl+W, Ctrl+U, Ctrl+K | delete a character, a word, to the start, to the end |
@@ -101,8 +127,8 @@ inserting and a block in normal mode.
 | `i` `a` `I` `A` `o` `O` | insert: here, after, at the line's start or end, on a new line below or above |
 | `u` Ctrl+R `.` | undo, redo, repeat the last change |
 | a number first | repeats: `3w` `2dd` `d2w` `5x` |
-| Enter | run the command / store the prompt, from either mode |
-| ESC | in normal mode: switch between COMMAND and INSTRUCT |
+| Enter | run the command / store the prompt / send the message, inserting or in normal mode |
+| ESC | in normal mode: COMMAND, INSTRUCT, CHAT, the next of them |
 
 Not there: visual mode, named registers, marks, search, `:` commands, macros.
 
@@ -161,16 +187,17 @@ namespace, the history file and `NO_COLOR` are those of the Python REPL. What
 differs:
 
 * the input is a box that grows with its text; Alt+Enter or Ctrl+J breaks a
-  line (in INSTRUCT mode also a backslash before Enter), and a prompt may have
-  several lines: a paste keeps its line breaks in both modes;
-* Shift+Tab switches modes as ESC does, and each mode keeps its own draft;
+  line (in INSTRUCT and CHAT mode also a backslash before Enter), and a prompt
+  or a message may have several lines: a paste keeps its line breaks;
+* Shift+Tab goes to the next mode as ESC does, and each mode keeps its own draft;
 * a line that starts with `/` is a command of the interface: `/help`,
   `/prompts`, `/vars`, `/struct`, `/mode`, `/clear`, `/exit`; typing `/` lists
   them and Tab completes;
 * while a command runs, a line shows for how long; Ctrl+C interrupts it. At an
   empty input, Ctrl+C twice leaves;
-* output that ends without a line break (a progress bar) is shown under the
-  transcript until its line is finished; a carriage return restarts it;
+* output that ends without a line break (an answer being generated, a progress
+  bar) is shown under the transcript until its line is finished; a carriage
+  return restarts it;
 * when a command reads a line (`input()`, a debugger), the box asks for it.
 
 The session runs in a Python process (`python -m witt.cli --serve`) that the
@@ -184,7 +211,9 @@ directly arrives on the error pipe and is shown as output too.
 When input or output is not a terminal (a pipe, a file, `TERM=dumb`), or with
 `--plain`, the REPL reads lines and prints results, with no escape sequences.
 Every line is Python; a line that starts with `> ` is an INSTRUCT prompt (with
-`--instruct`, every line is).
+`--instruct`, every line is), one that starts with `chat> ` is a message (with
+`--chat`, every line is). Messages in a row are one conversation; any other line
+ends it.
 
 ```bash
 printf '> The capital of Australia is\nprompts[0][-1][3].resid_post.norm()\n' | python -m witt MODEL

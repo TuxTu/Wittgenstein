@@ -18,8 +18,9 @@ states holds its own result. For each state of a plan the executor asks
 which of the entries the plan reads are blank, and the run returns
 exactly those (``State.fetch``): a read fills only what it refers to, and of
 that only what is not kept. It computes the tokens up to the last one of them
-and no further (``State.tokens_needed``). A state none of whose entries is
-blank does not run. An edit blanks only the entries it can change (the rectangular rule), and a
+and the layers up to the deepest, and no further (``State.tokens_needed``,
+``deepest_layer``). A state none of whose entries is blank does not run, and
+then what its edits' values read is not asked for either (``_settle``). An edit blanks only the entries it can change (the rectangular rule), and a
 clone starts with what its parent has kept: both come from the index of an
 entry. That index is worked out by the sheet
 (``sheet.Filing``); the store is given it and knows nothing else.
@@ -56,7 +57,7 @@ from .compile import (LATENT_READ, CaptureKey, CompileError, Plan, State, StateK
                       capture_key, capture_name, fmt_state, lower_ops, lower_reads, plan, state_key,
                       token_positions)
 from .core.sites import ModelSpec
-from .ir import Apply, Const, Prompt, Read, Run, Value, children, resolve_layers
+from .ir import GREEDY, Apply, Const, Prompt, Read, Run, Value, children, resolve_layers
 from .resolve import decided
 from .sheet import Filing
 from .store import Capture, Store, _empty, _select
@@ -171,9 +172,9 @@ class Executor:
         """A prompt no longer exists (``Filing.forget``)."""
         self.filing.forget(pid)
 
-    def copy(self, src: Prompt, dst: Prompt) -> None:
-        """A clone starts with its parent's index (``Filing.copy``)."""
-        self.filing.copy(src, dst)
+    def copy(self, src: Prompt, dst: Prompt, *part) -> None:
+        """A prompt made from another starts with its index (``Filing.copy``)."""
+        self.filing.copy(src, dst, *part)
 
     # -- one call ------------------------------------------------------------------
     def _evaluate(self, prompts, wants, runs, known_runs, live, differentiable=True) -> Outcome:
@@ -186,22 +187,20 @@ class Executor:
         out = Outcome(values=[], outputs={}, plan=p, _prompts=prompts, _spec=self.spec)
         out.timings["plan"] = time.perf_counter() - t0
         grads: Dict[StateKey, Dict[CaptureKey, Capture]] = {}  # differentiable results
+        self._settle(p, prompts, live)
+        ran: Set[str] = set()                    # the prompts an earlier stage ran
         for stage in p.stages:
             todo = []
             for st in stage:
-                watched = live is not None and st.key in live.captures
-                if watched or st.differentiable or st.parametric:
-                    st.fetch = None              # all it is read at: as it flows, or on its own graph
+                if st.fetch and st.key.prompt in ran:
+                    st.fetch = self._blank(prompts, st)      # that run may have filled some of it
+                if self._runs(st):
                     todo.append(st)
-                    continue
-                st.fetch = self._blank(prompts, st)
-                sampled = st.max_new_tokens == 0 or store.sample(st.prompt, st.key) is not None
-                if sampled and not st.fetch:
-                    out.reused.append(st.key)    # nothing it is read at is blank
                 else:
-                    todo.append(st)
+                    out.reused.append(st.key)    # nothing it is asked for is blank
             if todo:
                 self._run_stage(todo, prompts, grads, out, live)
+                ran.update(st.key.prompt for st in todo)
             for st in stage:
                 sample = store.sample(st.prompt, st.key)
                 if sample is not None:
@@ -212,13 +211,38 @@ class Executor:
         out.timings["values"] = time.perf_counter() - t0
         return out
 
+    def _settle(self, p: Plan, prompts, live: Optional[LiveReads]) -> None:
+        """Which states run, and for what (``State.fetch``). Backwards through the
+        stages: a state is asked for what the wants read of it, and for what the
+        edits' values read of it in the later states that run. So when nothing
+        of an edited prompt is blank, the activations its edits were made from
+        are not computed again to say so."""
+        for stage in reversed(p.stages):
+            for st in stage:
+                if st.stop:                      # drawn before: as long as it came to be
+                    sample = self.filing.sample(st.prompt, st.key)
+                    st.max_new_tokens = st.max_new_tokens if sample is None else len(sample.output_ids)
+                watched = live is not None and st.key in live.captures
+                if watched or st.differentiable or st.parametric:
+                    st.fetch = None              # all it is read at: as it flows, or on its own graph
+                else:
+                    st.fetch = self._blank(prompts, st)
+                if st.sources and self._runs(st):
+                    for key, ck, pos in st.sources:
+                        p.states[p.resolve(key)].ask(ck, pos)
+
+    def _runs(self, st: State) -> bool:
+        """Whether something a state is asked for is blank, or its sample is not drawn yet."""
+        return st.fetch is None or bool(st.fetch) or (
+            st.max_new_tokens > 0 and self.filing.sample(st.prompt, st.key) is None)
+
     def _blank(self, prompts, st: State) -> Dict[CaptureKey, Positions]:
-        """The entries the plan reads of a state that the store does not keep."""
+        """The entries a state is asked for that the store does not keep."""
         blank, ask, p, key = {}, self.filing.blank, st.prompt, st.key
-        for ck, cover in st.coverage.items():
+        for ck, cover in st.asked.items():
             need = cover.positions()
             if need.items is None and need.stop is None:
-                need = Positions.range(need.start, st.computed_limit())   # what its run computes
+                need = _to_the_end(need, st)
             lacking = ask(prompts, p, key, ck, need)
             if lacking is not None:
                 blank[ck] = lacking
@@ -267,7 +291,7 @@ class Executor:
         for new reads is replayed as a prefill of its own tokens (the same
         positions; it is never resampled). In both, a latent run's fed inputs
         come back as recorded constants. A run for blank entries ends at the
-        last token they depend on."""
+        last token and the last layer they depend on."""
         P = len(st.prompt.input_ids)
         ids, new_tokens, fed = list(st.prompt.input_ids), st.max_new_tokens, None
         if st.extends is not None:
@@ -286,9 +310,12 @@ class Executor:
             if self._decide(st, ops, prompts):
                 return None
             ids = ids[:st.tokens_needed(len(ids), self.spec)]
+            deepest = st.deepest_layer(ops)
+            ops = [o for o in ops if o.layer <= deepest]
         program = WireProgram(ops=ops, reads=lower_reads(st, live) + latent, spec=self.spec.to_dict())
         return BackendRequest(input_ids=ids, program=program, max_new_tokens=new_tokens,
-                              sampling=st.sampling)
+                              sampling=st.sampling if new_tokens else GREEDY,
+                              stop=st.stop if new_tokens else ())
 
     def _decide(self, st: State, ops: List[WireOp], prompts) -> bool:
         """File the entries a ``set`` decides: where the trace of a unit ends
@@ -318,6 +345,8 @@ class Executor:
         """Take a state's result: its entries into the store (or, when
         differentiable, kept for this call on the autograd graph), its sample
         and fed inputs kept while its prompt lives."""
+        if st.max_new_tokens > 0 and res.output_ids:
+            st.max_new_tokens = len(res.output_ids)      # it may have stopped before its last
         names = {capture_name(k): k for k in st.coverage}
         latent = res.result.reads.pop(LATENT_READ, None)
         captures = {names[n]: Capture(*entry) if entry[1].numel()
@@ -345,12 +374,18 @@ class Executor:
                 return _select(c if c is not None else _empty(self.spec, ck, None), pos, what)
             st = plan.states[key]
             if not pos.is_explicit and pos.stop is None:
-                pos = Positions.range(pos.start, st.computed_limit())
+                pos = _to_the_end(pos, st)
             return self.filing.read(prompts, st.prompt, key, ck, pos, what)
 
         def read(rd: Read) -> torch.Tensor:
             return _assemble(rd, prompts, self.spec, rows)
         return read
+
+
+def _to_the_end(pos: Positions, st: State) -> Positions:
+    """An open-ended range up to the last token its run computes: none of them,
+    when a generation stopped before the range begins."""
+    return Positions.range(pos.start, max(pos.start, st.computed_limit()))
 
 
 # ---------------------------------------------------------------------------

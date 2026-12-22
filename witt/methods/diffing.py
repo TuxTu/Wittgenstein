@@ -21,6 +21,7 @@ from typing import List, Sequence, Tuple
 import torch
 
 from ..frontend.model import Model, compute
+from .batches import per_batch
 
 #: Patchscope prompt of the paper: the model continues an identity mapping.
 IDENTITY = "tok → tok\ncat → cat\n?"
@@ -38,20 +39,18 @@ def _rows(m: Model, texts: Sequence[str], layer: int, positions: List[int], modu
           batch: int) -> Tuple[torch.Tensor, torch.Tensor]:
     total = torch.zeros(len(positions), m.spec.feature_dim(module), dtype=torch.float64)
     norms = torch.zeros(len(positions), dtype=torch.float64)
-    n = 0
-    for i in range(0, len(texts), batch):
-        ps = [m.prompt(t, add_special_tokens=True) for t in texts[i:i + batch]]
-        ps = [p for p in ps if len(p) > max(positions)]
-        if not ps:
-            continue
-        vals = compute(*[p[positions][layer][module] for p in ps])
-        for v in (vals if isinstance(vals, list) else [vals]):
-            v = v.double().cpu()
+    n, longest = 0, max(positions)
+    for values in per_batch(m, texts, batch,
+                            lambda p: p[positions][layer][module] if len(p) > longest else None):
+        for v in values:
+            if v is None:                        # too short to have every position
+                continue
+            v = v.double()
             total += v
             norms += v.norm(dim=-1)
             n += 1
     if n == 0:
-        raise ValueError(f"no text has more than {max(positions)} tokens")
+        raise ValueError(f"no text has more than {longest} tokens")
     return total / n, norms / n
 
 

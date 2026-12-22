@@ -20,6 +20,7 @@ class BackendRequest:
     program: WireProgram
     max_new_tokens: int = 0
     sampling: Sampling = GREEDY
+    stop: Tuple[int, ...] = ()                   # token ids that end the generation
 
 
 @dataclass
@@ -41,8 +42,9 @@ class Backend(Protocol):
         """Run every request (a backend may batch them) and return results in order.
 
         Semantics every backend must honour, so results agree across backends:
-        exactly ``max_new_tokens`` tokens are generated (no early stop at EOS);
-        positions ``[0, len(input_ids) + max(max_new_tokens, 1) - 1)`` are computed;
+        n tokens are generated: ``max_new_tokens`` (no early stop at EOS), or fewer
+        when one of ``stop`` is generated first, which is then the last of them;
+        positions ``[0, len(input_ids) + max(n, 1) - 1)`` are computed;
         captures cover the requested positions within that range, in ascending order.
 
         ``on_rows(i, rows)``: request i's live reads (``WireRead.live``) as its

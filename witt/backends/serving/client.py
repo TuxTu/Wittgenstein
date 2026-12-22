@@ -46,7 +46,8 @@ def prepare(requests: Sequence[BackendRequest], spec: ModelSpec) -> Prepared:
         validate(r.program, spec)
         own = [rd for rd in r.program.reads if is_next_logprob(rd)]
         program = WireProgram(ops=r.program.ops, spec=r.program.spec,
-                              reads=[rd for rd in r.program.reads if not is_next_logprob(rd)])
+                              reads=[rd for rd in r.program.reads if not is_next_logprob(rd)],
+                              output=bool(r.max_new_tokens or own))
         native.append(own)
         if program.ops or program.reads:
             wid = bundle_rid(bundle, i)
@@ -155,7 +156,7 @@ def answer_logprobs(req: BackendRequest, reads: List[WireRead], table: Dict[int,
                     res: BackendResult) -> None:
     """Fill next_logprob reads from ``table``: position -> log-probability of the
     token after it (an input token's within the prompt, an output token's after)."""
-    limit = computed_limit(len(req.input_ids), req.max_new_tokens)
+    limit = computed_limit(len(req.input_ids), len(res.output_ids))
     for rd in reads:
         pos, _ = rd.positions.window(0, limit)          # the positions computed, ascending
         vals = torch.tensor([table.get(int(p), float("nan")) for p in pos], dtype=torch.float32)

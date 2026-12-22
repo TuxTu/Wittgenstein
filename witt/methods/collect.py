@@ -14,22 +14,12 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Callable, Dict, Iterable, Iterator, List, Sequence, Union
+from typing import Callable, Dict, Iterable, List, Sequence, Union
 
 import torch
 
-from ..frontend.model import Model, compute
-
-
-def _batches(items: Iterable, n: int) -> Iterator[List]:
-    batch = []
-    for x in items:
-        batch.append(x)
-        if len(batch) == n:
-            yield batch
-            batch = []
-    if batch:
-        yield batch
+from ..frontend.model import Model
+from .batches import per_batch
 
 
 def collect(m: Model, texts: Iterable[Union[str, Sequence[int]]],
@@ -41,21 +31,16 @@ def collect(m: Model, texts: Iterable[Union[str, Sequence[int]]],
 
     os.makedirs(out_dir, exist_ok=True)
     paths = []
-    for i, chunk in enumerate(_batches(texts, batch)):
-        prompts = [m.prompt(t) for t in chunk]
-        names = list(select)
-        values = compute(*[select[n](p) for p in prompts for n in names])
-        if not isinstance(values, list):
-            values = [values]
+    for i, values in enumerate(per_batch(m, texts, batch, lambda p: {n: f(p) for n, f in select.items()})):
         tensors: Dict[str, torch.Tensor] = {}
-        for j, name in enumerate(names):
-            rows = [values[k * len(names) + j].detach().cpu() for k in range(len(prompts))]
+        for name in select:
+            rows = [v[name].detach() for v in values]
             rows = [r[None] if r.dim() <= 1 else r for r in rows]
             lengths = torch.tensor([0] + [r.shape[0] for r in rows])
             data = torch.cat(rows)
             tensors[name] = data.to(dtype) if data.is_floating_point() else data
             tensors[f"{name}.offsets"] = torch.cumsum(lengths, 0)
         path = os.path.join(out_dir, f"shard-{i:05d}.safetensors")
-        save_file(tensors, path, metadata={"prompts": json.dumps(len(prompts)), "model": m.path})
+        save_file(tensors, path, metadata={"prompts": json.dumps(len(values)), "model": m.path})
         paths.append(path)
     return paths

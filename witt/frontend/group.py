@@ -60,11 +60,12 @@ class PromptGroup(_Members):
         return PromptGroup([p.clone() for p in self.prompts])
 
     def generate(self, max_new_tokens: int = 32, *, temperature: float = 0.0, top_p: float = 1.0,
-                 top_k: int = 0, seed: Optional[int] = None, latent: int = 0,
+                 top_k: int = 0, seed: Optional[int] = None, stop=None, latent: int = 0,
                  latent_from=None) -> "GroupGeneration":
-        """One generation per member, sampled in one batched plan."""
+        """One generation per member, sampled in one batched plan. With ``stop``
+        (``Prompt.generate``) each ends where it ends: their lengths may differ."""
         return GroupGeneration([p.generate(max_new_tokens, temperature=temperature, top_p=top_p,
-                                           top_k=top_k, seed=seed, latent=latent,
+                                           top_k=top_k, seed=seed, stop=stop, latent=latent,
                                            latent_from=latent_from)
                                 for p in self.prompts])
 
@@ -87,7 +88,17 @@ class GroupGeneration(_Members):
     @property
     def token_ids(self) -> List[List[int]]:
         """Every member's sample, generated in one batched plan."""
-        return [t.tolist() for t in self._model.compute(list(self.generations))]
+        out = [t.tolist() for t in self._model.compute(list(self.generations))]
+        for g, ids in zip(self.generations, out):
+            g._count = len(ids)
+        return out
+
+    def _bind(self, key):
+        """Naming their positions takes their lengths: those that may stop early
+        are sampled first, together."""
+        if any(g._count is None for g in self.generations):
+            self.token_ids
+        return _Members._bind(self, key)
 
     @property
     def texts(self) -> List[str]:
@@ -95,7 +106,9 @@ class GroupGeneration(_Members):
         return [g.text for g in self.generations]
 
     def logprob(self, through_thoughts: bool = False) -> ActivationRef:
-        """(members, max_new_tokens) teacher-forced log-probabilities."""
+        """(members, tokens) teacher-forced log-probabilities."""
+        if any(g._count is None for g in self.generations):
+            self.token_ids                                   # sample them together
         return stacked([g.logprob(through_thoughts) for g in self.generations])
 
     def __repr__(self) -> str:

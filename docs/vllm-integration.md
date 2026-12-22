@@ -119,6 +119,7 @@ least one token, so a prefill-only request samples one, which is dropped.
 | `graph_sites` (opt-in) | the model is not compiled (`compilation_config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}`); `witt_install` captures the decode graphs again with the resident sites' buffers in; a step whose witt requests only add and read at resident sites replays its graph (§4.1) |
 | async scheduling (on by default) | unaffected: edits and reads are stream-ordered with the forward |
 | chunked prefill | each chunk is one forward; positions come from `num_computed_tokens` |
+| stopping early | as on SGLang (`docs/sglang-integration.md` §4): a step whose requests all only read ends after the deepest layer they need. vLLM samples a token for every request; a reading one's is thrown away |
 | prefix caching | witt requests are salted: they neither reuse nor seed a shared prefix |
 | preemption (recompute) | recomputed positions are captured again; the latest capture wins |
 | tensor parallelism | sharded sites (`attn_z`, `mlp_act`, the vocabulary-parallel head) are gathered; each rank applies its part of an edit |

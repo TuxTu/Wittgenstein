@@ -223,8 +223,15 @@ As built, the builder's choices within those (the places to push back on):
   on units at tokens ≤ T and layers ≤ L, so the tokens after the last one read
   are not run. Reads at the last token gain nothing. Whole runs remain for
   attention patterns, gradients, trained edit values and monitored generations.
-  The layer side of the same rule (stop after the deepest layer read) is built
-  on the torch backend only. **[settled; built 2026-12-22]**
+  The layer side of the same rule: a run stops after the deepest layer read,
+  on every backend. A serving engine passes the later layers through untouched
+  when every request in a batch only reads (agreed 2026-12-22); ordinary
+  generation is as it was. Not under tensor parallelism yet. **[settled; built
+  2026-12-22]**
+- **What an edit's value reads is asked for only when the edited prompt has to
+  run** (agreed 2026-12-22). Before, a look at an edited prompt asked for it
+  every time, and ran its source again if it was no longer kept. **[settled;
+  built 2026-12-22]**
 - **A clone takes over only the versions it can read, and does not hold its
   parent** (agreed 2026-12-22). Before, a loop that went on from an edited clone
   each step kept every step's vectors and every prompt. **[settled; built
@@ -386,6 +393,47 @@ interfaces", and from the settled items above.
 - **Values and parameters.** **[built]** A plain tensor written into an edit
   is used as it was at that line (a later in-place change of it is reported);
   a tensor that requires grad is a parameter, read when the model runs.
+
+## 6b. Brought over from the first version (2026-12-22)
+
+The first version (`TuxTu/Wittgenstein`, `main`) had chats built message by
+message, spans of an answer's reasoning, generations that end at the
+end-of-sequence token, `step()`, CHAT mode and the Apple GPU. The designer:
+"Yes, I want to bring the features over". That chats and `step()` give new
+prompts which keep the edits was said before building; the rest of the rules are
+the builder's choices, each **[built 2026-12-22]**.
+
+- **A prompt's tokens never change.** So `p.step()` and `c.add_user(...)` return
+  a new prompt, and the one they start from stays as it is, with every
+  reference to it. (The first version changed the prompt in place.)
+- **A chat is what its template makes of its messages**, always: the tokens of
+  `c.add_user(t)` are those of `m.chat` for the longer list. Hence a template
+  that leaves the reasoning out of earlier answers takes it out of the new
+  chat, and what follows it moves.
+- **Edits follow their tokens** (`witt/frontend/carry.py`). An edit is of
+  certain tokens; in the new prompt it is on the same ones, wherever they are,
+  each with its own row of the value. It goes when its tokens do. Equal tokens
+  of different parts are not the same ones: an edit of an unanswered
+  invitation (`<|im_start|>assistant`) moves to the end with it, though the
+  new message begins with an equal token where the invitation was. The
+  selections that are no list of tokens: `witt.ALL` is every token, so the
+  new ones too; `witt.GEN` is what the model generates, so the answer that was
+  generated under it and what the new prompt generates, not a message somebody
+  wrote. One edit can thus become two records. An edit of one token still to be
+  generated (`c[len(c) + 6]`) goes to that token of the answer, or with it if
+  the answer ended before.
+- **What is kept goes along** as far as both prompts have the same tokens from
+  the start (the rectangular rule: nothing after a token changes it), and with
+  it what was read of the generation that became the answer. Not if that was
+  fed states (`latent`): what it computed is not of the tokens it is written as.
+- **`stop` is asked for.** A generation has exactly `max_new_tokens` tokens
+  unless `stop` is given, as before: shapes are known without running, and
+  every member of a sweep has as many. With `stop` its length is known only
+  once it has run, so asking for it, or for a position, runs it.
+- **A monitor's value may be a function of the generation**: the way to name
+  the positions of one that has not ended yet.
+- **An attention pattern of such a generation is not watched live**: its width
+  is the number of tokens there will be. It can be read afterwards.
 
 ## 7. Superseded — do not revive
 

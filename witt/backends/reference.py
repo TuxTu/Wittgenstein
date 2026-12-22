@@ -185,7 +185,7 @@ class ReferenceBackend:
                 # them: a monitor sees every token, also where no value has a row.
                 rows = {n: res.result.reads[n] for n in live if res.result.reads[n][0].numel()}
                 ids = list(r.input_ids) + res.output_ids
-                pos = torch.arange(computed_limit(len(r.input_ids), r.max_new_tokens))
+                pos = torch.arange(computed_limit(len(r.input_ids), len(res.output_ids)))
                 rows[TOKENS] = (pos, torch.tensor([ids[p] for p in pos.tolist()], dtype=torch.long))
                 on_rows(i, rows)
             results.append(res)
@@ -209,6 +209,8 @@ class ReferenceBackend:
                 tok = int(out.logits[0, -1].argmax())
                 output_ids.append(tok)
                 for k in range(1, n_new):
+                    if tok in req.stop:
+                        break
                     run.pos0, run.n = prompt_len + k - 1, 1
                     out = self.model(input_ids=torch.tensor([[tok]], device=self.device),
                                      past_key_values=past, use_cache=True)
@@ -220,7 +222,7 @@ class ReferenceBackend:
         unreached = (set(run.ops) | set(run.reads) | set(run.sinks)) - run.visited
         if unreached:
             raise BackendError(f"sites with work were never reached: {sorted(unreached)}")
-        limit = computed_limit(prompt_len, n_new)
+        limit = computed_limit(prompt_len, len(output_ids))
         return BackendResult(output_ids=output_ids, result=run.result(limit))
 
     def close(self) -> None:

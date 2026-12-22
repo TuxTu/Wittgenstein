@@ -1,5 +1,5 @@
 diff --git a/docs/compile-interface.md b/docs/compile-interface.md
-index c097a54..0a8816c 100644
+index dcba3dd..9904133 100644
 --- a/docs/compile-interface.md
 +++ b/docs/compile-interface.md
 @@ -28,7 +28,7 @@ backend and returns the frontend's values.
@@ -12,11 +12,10 @@ index c097a54..0a8816c 100644
  
  * **Selectors.** Token positions are absolute; negatives count from the end of the
 diff --git a/docs/guide.md b/docs/guide.md
-index 7bde835..283c3d9 100644
 --- a/docs/guide.md
 +++ b/docs/guide.md
-@@ -299,8 +299,10 @@ generated positions whose activations exist (all but the last token, which is
- never fed back), and `gen[:][-1].logits` row i predicts `gen.token_ids[i + 1]`.
+@@ -367,8 +367,10 @@
+ `gen[:][-1].logits` row i predicts `gen.token_ids[i + 1]`.
  Reading prompt positions next to a generation of the same version costs no
  extra forward. Sampling is greedy at temperature 0; otherwise from the tempered
 -distribution, restricted by `top_k` (0: all tokens) and `top_p` (the smallest
@@ -29,7 +28,7 @@ index 7bde835..283c3d9 100644
  `p.logprob()` the prompt's own tokens, each given the ones before it.
  
 diff --git a/witt/backends/sglang/__init__.py b/witt/backends/sglang/__init__.py
-index 6f08af0..5d6efac 100644
+index 3b86061..81fbb2b 100644
 --- a/witt/backends/sglang/__init__.py
 +++ b/witt/backends/sglang/__init__.py
 @@ -40,6 +40,11 @@ RESULT_KEY = "witt"
@@ -45,10 +44,10 @@ index 6f08af0..5d6efac 100644
      if s.seed is not None:
          out["sampling_seed"] = s.seed
 diff --git a/witt/backends/torch/__init__.py b/witt/backends/torch/__init__.py
-index 5755dfb..5bdbf0a 100644
+index 49364cc..1fcdeee 100644
 --- a/witt/backends/torch/__init__.py
 +++ b/witt/backends/torch/__init__.py
-@@ -536,9 +536,10 @@ class TorchBackend:
+@@ -543,9 +543,10 @@ class TorchBackend:
  
  def sample(logits: torch.Tensor, reqs: Sequence[BackendRequest], generator) -> torch.Tensor:
      """One token per row: greedy at temperature 0, else from the softmax at the
@@ -62,7 +61,7 @@ index 5755dfb..5bdbf0a 100644
      dev = logits.device
      temps = torch.tensor([r.sampling.temperature for r in reqs], device=dev, dtype=torch.float32)
      greedy = logits.argmax(-1)
-@@ -551,7 +552,10 @@ def sample(logits: torch.Tensor, reqs: Sequence[BackendRequest], generator) -> t
+@@ -558,7 +559,10 @@ def sample(logits: torch.Tensor, reqs: Sequence[BackendRequest], generator) -> t
          k = torch.tensor(ks, device=dev)
          kth = z.topk(max(ks), dim=-1).values.gather(1, (k - 1)[:, None])
          z = z.masked_fill(z < kth, float("-inf"))
@@ -75,7 +74,7 @@ index 5755dfb..5bdbf0a 100644
      if bool((ps < 1).any()):                # outside the smallest set reaching top_p: never
          sp, idx = probs.sort(dim=-1, descending=True)
 diff --git a/witt/backends/vllm/__init__.py b/witt/backends/vllm/__init__.py
-index 9f55a02..a656f67 100644
+index 6025b98..2a67b2b 100644
 --- a/witt/backends/vllm/__init__.py
 +++ b/witt/backends/vllm/__init__.py
 @@ -39,6 +39,11 @@ from . import plugin
@@ -91,64 +90,81 @@ index 9f55a02..a656f67 100644
  
  
 diff --git a/witt/frontend/group.py b/witt/frontend/group.py
-index 08b2933..66cf6d4 100644
+index c6a8f7e..173933b 100644
 --- a/witt/frontend/group.py
 +++ b/witt/frontend/group.py
-@@ -60,11 +60,11 @@ class PromptGroup(_Members):
+@@ -60,12 +60,12 @@ class PromptGroup(_Members):
          return PromptGroup([p.clone() for p in self.prompts])
  
      def generate(self, max_new_tokens: int = 32, *, temperature: float = 0.0, top_p: float = 1.0,
--                 top_k: int = 0, seed: Optional[int] = None, latent: int = 0,
-+                 top_k: int = 0, min_p: float = 0.0, seed: Optional[int] = None, latent: int = 0,
-                  latent_from=None) -> "GroupGeneration":
-         """One generation per member, sampled in one batched plan."""
+-                 top_k: int = 0, seed: Optional[int] = None, stop=None, latent: int = 0,
+-                 latent_from=None) -> "GroupGeneration":
++                 top_k: int = 0, min_p: float = 0.0, seed: Optional[int] = None, stop=None,
++                 latent: int = 0, latent_from=None) -> "GroupGeneration":
+         """One generation per member, sampled in one batched plan. With ``stop``
+         (``Prompt.generate``) each ends where it ends: their lengths may differ."""
          return GroupGeneration([p.generate(max_new_tokens, temperature=temperature, top_p=top_p,
--                                           top_k=top_k, seed=seed, latent=latent,
-+                                           top_k=top_k, min_p=min_p, seed=seed, latent=latent,
+-                                           top_k=top_k, seed=seed, stop=stop, latent=latent,
++                                           top_k=top_k, min_p=min_p, seed=seed, stop=stop, latent=latent,
                                             latent_from=latent_from)
                                  for p in self.prompts])
  
 diff --git a/witt/frontend/roots.py b/witt/frontend/roots.py
-index 00246d4..6478aac 100644
+index 6883f29..5bb36de 100644
 --- a/witt/frontend/roots.py
 +++ b/witt/frontend/roots.py
-@@ -249,17 +249,19 @@ class Prompt(Root):
+@@ -264,32 +264,34 @@ class Prompt(Root):
  
      # -- inference -------------------------------------------------------------------
      def generate(self, max_new_tokens: int = 32, *, temperature: float = 0.0, top_p: float = 1.0,
--                 top_k: int = 0, seed: Optional[int] = None, latent: int = 0,
-+                 top_k: int = 0, min_p: float = 0.0, seed: Optional[int] = None, latent: int = 0,
-                  latent_from=None) -> "Generation":
+-                 top_k: int = 0, seed: Optional[int] = None, stop=None, latent: int = 0,
+-                 latent_from=None) -> "Generation":
++                 top_k: int = 0, min_p: float = 0.0, seed: Optional[int] = None, stop=None,
++                 latent: int = 0, latent_from=None) -> "Generation":
          """A generation from the prompt as it is now, edits included: exactly
          ``max_new_tokens`` tokens (it does not stop at an end-of-sequence token;
--        ``.text`` does). Greedy at temperature 0. ``seed``: sample with a
--        generator of this seed, so the same seed gives the same sample from the
--        same distribution (compare a steered and an unsteered run under the
--        same noise). It runs when it is looked at (``.text``, ``.token_ids``)
--        or computed with other values (``witt.compute``)."""
-+        ``.text`` does). Greedy at temperature 0. ``min_p``: sample only among
-+        the tokens at least this share of the most likely token's probability
-+        (``witt.ir.Sampling``). ``seed``: sample with a generator of this seed,
-+        so the same seed gives the same sample from the same distribution
-+        (compare a steered and an unsteered run under the same noise). It runs
-+        when it is looked at (``.text``, ``.token_ids``) or computed with other
-+        values (``witt.compute``)."""
+         ``.text`` does), or with ``stop`` at most that many. ``stop=True``: it
+         ends at the model's end-of-sequence tokens (``m.eos_ids``);
+         ``stop="</think>"``, a token id or a list of them: at these too. The
+-        token it ends at is its last. Greedy at temperature 0. ``seed``: sample
+-        with a generator of this seed, so the same seed gives the same sample
++        token it ends at is its last. Greedy at temperature 0. ``min_p``: sample
++        only among the tokens at least this share of the most likely token's
++        probability (``witt.ir.Sampling``). ``seed``: sample with a generator of this seed, so the same seed gives the same sample
+         from the same distribution (compare a steered and an unsteered run
+         under the same noise). It runs when it is looked at (``.text``,
+         ``.token_ids``) or computed with other values (``witt.compute``); one
+         that may stop early, also when its length is asked for or one of its
+         positions is named, since how many there are is known only then."""
          return Generation(self, max_new_tokens, temperature, top_p, top_k, latent, latent_from,
--                          seed=seed)
-+                          seed=seed, min_p=min_p)
+-                          seed=seed, stop=stop)
++                          seed=seed, stop=stop, min_p=min_p)
  
-     def logprob(self) -> ActivationRef:
-         """The log-probability of each token after the first, given the tokens
-@@ -279,7 +281,7 @@ class Generation(Root):
+     def step(self, n: int = 1, *, temperature: float = 0.0, top_p: float = 1.0, top_k: int = 0,
+-             seed: Optional[int] = None) -> "Prompt":
++             min_p: float = 0.0, seed: Optional[int] = None) -> "Prompt":
+         """This prompt and its next token (or the next ``n``), generated under
+         its edits: a new prompt, this one stays as it is. It has the edits of
+         this one, and what is kept of its tokens. So ``p.step().step()`` ends in
+         the two tokens of ``p.generate(2)``, and each token can be looked at,
+         and edits added, before the next. (Each step is a run over the prompt:
+         for many tokens at once, ``generate``.)"""
+-        ids = self.generate(n, temperature=temperature, top_p=top_p, top_k=top_k, seed=seed).token_ids
++        ids = self.generate(n, temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
++                            seed=seed).token_ids
+         old, end = len(self), len(self) + len(ids)
+         q = Prompt(self._model, self.token_ids + ids)
+         hand_on(self, q, Moved(old, range(end), reply=(old, end), run=(self.version, "")))
+@@ -315,7 +317,7 @@ class Generation(Root):
  
      def __init__(self, prompt: Prompt, max_new_tokens: int, temperature: float,
                   top_p: float = 1.0, top_k: int = 0, latent: int = 0, latent_from=None,
--                 seed: Optional[int] = None):
-+                 seed: Optional[int] = None, min_p: float = 0.0):
+-                 seed: Optional[int] = None, stop=None):
++                 seed: Optional[int] = None, stop=None, min_p: float = 0.0):
          """``latent=k``: the first k generated inputs are not the sampled tokens'
          embeddings but the model's own state one position back (continuous
          thoughts), from ``latent_from`` = (layer, module), by default the final
-@@ -289,7 +291,7 @@ class Generation(Root):
+@@ -325,7 +327,7 @@ class Generation(Root):
          if max_new_tokens < 1:
              raise ValueError("a generation produces at least one token")
          self.prompt, self.max_new_tokens = prompt, max_new_tokens
@@ -158,10 +174,10 @@ index 00246d4..6478aac 100644
          self._ir_prompt = prompt._ir_prompt
          self.version = prompt.version
 diff --git a/witt/ir.py b/witt/ir.py
-index 103704f..fb4fa52 100644
+index e0378bf..863d425 100644
 --- a/witt/ir.py
 +++ b/witt/ir.py
-@@ -341,19 +341,24 @@ class Sampling:
+@@ -364,19 +364,24 @@ class Sampling:
      """How a generation picks each token, defined once and carried by every
      layer (front end, IR, plan, backend request); each backend translates it in
      one place. Greedy at temperature 0; else from the softmax at

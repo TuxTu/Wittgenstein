@@ -29,6 +29,7 @@ from ..frontend.group import PromptGroup
 from ..frontend.model import Model, compute
 from ..frontend.roots import ALL, Prompt
 from ..frontend.ref import ActivationRef
+from .batches import per_batch
 
 Where = Union[int, slice, object, Callable]
 
@@ -50,18 +51,17 @@ def mean_activations(m: Model, items: Iterable, *, where: Where = -1,
                      batch: int = 32) -> torch.Tensor:
     """(len(layers), d): the mean over items of each item's mean over its
     ``where`` tokens, fp32 on the CPU."""
-    items, layers = _items(m, items), _layers(m, layers)
-    if not items:
-        raise ValueError("no items to average")
+    layers, n = _layers(m, layers), 0
     total = torch.zeros(len(layers), m.spec.feature_dim(module), dtype=torch.float64)
-    for i in range(0, len(items), batch):
-        chunk = items[i:i + batch]
-        refs = [x[where(x) if callable(where) else where][layers][module] for x in chunk]
-        values = compute(*refs)
-        for v in (values if isinstance(values, list) else [values]):
-            v = v.double().cpu()
+    for values in per_batch(m, items, batch,
+                            lambda x: x[where(x) if callable(where) else where][layers][module]):
+        n += len(values)
+        for v in values:
+            v = v.double()
             total += v.mean(0) if v.dim() == 3 else v      # (T, L, d) -> (L, d)
-    return (total / len(items)).float()
+    if not n:
+        raise ValueError("no items to average")
+    return (total / n).float()
 
 
 @dataclass

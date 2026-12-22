@@ -45,10 +45,13 @@ nothing else edits.
    the activation `x` is a view of (what tells `infer` that `x.T` is a view?).
 4. `witt/frontend/roots.py`: `Root` (the ref of depth 0; `_bind` binds
    tokens), `Prompt` (`_token_selector`, `_write`,
-   `_keep`, `clone`), `Generation` (its token axis, `logprob` and `_Replay`),
-   `Span`.
+   `_keep`, `clone`, `step`), `Generation` (its token axis, and when its length
+   is known; `logprob` and `_Replay`), `Span`.
 5. `witt/frontend/pushdown.py` (only skim: A06 returns to it), `group.py` and
-   `chat.py` (spans from character offsets).
+   `chat.py` (spans from character offsets; `_find`: why is the template run a
+   second time, with marks in place of the messages?).
+   `carry.py`: what a new prompt takes over from the one it was made from
+   (which edits does `c.add_user(...)` drop, and which does it make two of?).
 6. `scripts/class_tree.py`'s output, next to the code.
 
 ## Try it

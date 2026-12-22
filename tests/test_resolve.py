@@ -219,7 +219,8 @@ def plain(fm, ref, monkeypatch) -> torch.Tensor:
     with monkeypatch.context() as m:
         m.setattr("witt.compile.resolve", lambda ops: ops)
         m.setattr(Executor, "_decide", lambda self, st, ops, prompts: False)
-        m.setattr("witt.compile.State.tokens_needed", lambda self, n, spec: n)      # and every token run
+        m.setattr("witt.compile.State.tokens_needed", lambda self, n, spec: n)      # every token run,
+        m.setattr("witt.compile.State.deepest_layer", lambda self, ops: fm.n_layers)     # every edit sent
         return Executor(fm.spec, fm.engine, fm.engine).evaluate(fm._prompts, [ref._node]).values[0]
 
 

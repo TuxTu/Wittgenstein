@@ -10,7 +10,7 @@ index 4d2edb7..72781de 100644
      if alias:
          stages = _stages(states)
      _check_computed(states)
-@@ -366,6 +367,28 @@ def _ride_along(states: Dict[StateKey, State]) -> Dict[StateKey, StateKey]:
+@@ -366,6 +367,27 @@ def _ride_along(states: Dict[StateKey, State]) -> Dict[StateKey, StateKey]:
      return alias
  
  
@@ -26,8 +26,7 @@ index 4d2edb7..72781de 100644
 +        target = first.setdefault((tuple(st.prompt.input_ids), tuple(map(id, st.patches))), key)
 +        if target == key:
 +            continue
-+        for ck, cov in st.coverage.items():
-+            states[target].coverage.setdefault(ck, _Coverage()).merge(cov)
++        states[target].absorb(st)
 +        alias[key] = target
 +        del states[key]
 +    if alias:

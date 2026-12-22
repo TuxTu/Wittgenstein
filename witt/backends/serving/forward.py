@@ -87,8 +87,12 @@ class RequestState:
     chunks: Dict[str, List[Tuple[Any, torch.Tensor, Any]]] = field(default_factory=dict)
     sinks: Dict[str, torch.Tensor] = field(default_factory=dict)
     live: Set[str] = field(default_factory=set)     # reads delivered as computed
+    #: the last layer that has to run for its reads (n_layers: what follows the
+    #: last one); None: all of the model, for what the engine itself returns
+    last_layer: Optional[int] = None
     error: Optional[str] = None
     forwards: int = 0
+    short_forwards: int = 0                         # of those, the ones that ended early
     eager_forwards: int = 0
     graph_forwards: int = 0
 
@@ -181,6 +185,10 @@ class ForwardCtx:
     done: Set[Tuple[Site, str]] = field(default_factory=set)   # (site, "edit" | "read") that ran
     graph: bool = False          # this forward replays a CUDA graph with resident edits
     capture: bool = False        # the engine is capturing a decode graph (Runtime.capture_ctx)
+    #: the last layer this forward has to run (None: all of them), and what that
+    #: layer returned: the layers after it return the same (``hooks.Passable``)
+    stop_after: Optional[int] = None
+    passed: Any = None
     #: live reads: the forward's input tokens up to the last live row (a host
     #: buffer, filled by the forward's stream), and (state, first row, first
     #: position, rows) per request with live reads

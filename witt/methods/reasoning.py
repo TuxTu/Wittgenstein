@@ -26,6 +26,7 @@ import torch
 from ..frontend.group import GroupGeneration
 from ..frontend.model import Model, compute
 from ..frontend.roots import Span
+from .batches import at_once, batches
 
 _SENTENCE = re.compile(r"[^.!?\n]*(?:[.!?]+|\n+|$)")
 
@@ -104,29 +105,12 @@ def resample(m: Model, tr: Trace, answer: Callable[[str], Optional[str]], *, rol
     S = len(tr.spans)
     bounds = list(range(S + 1)) if boundaries is None else list(boundaries)
     starts = [tr.spans[i].start if i < S else len(tr.ids) for i in bounds]
-    gens = GroupGeneration([m.prompt(tr.ids[:s]).generate(max_new_tokens, temperature=temperature, top_p=top_p)
-                            for s in starts for _ in range(rollouts)])
-    eos = set(_eos_ids(m))
-    texts = []
-    for toks in gens.token_ids:
-        cut = next((k for k, t in enumerate(toks) if t in eos), len(toks))
-        texts.append(m.tokenizer.decode(toks[:cut]))
+    texts = GroupGeneration([
+        m.prompt(tr.ids[:s]).generate(max_new_tokens, temperature=temperature, top_p=top_p, stop=True)
+        for s in starts for _ in range(rollouts)]).texts
     answers = [[answer(t) for t in texts[b * rollouts:(b + 1) * rollouts]] for b in range(len(bounds))]
     firsts = [[_first_sentence(t) for t in texts[b * rollouts:(b + 1) * rollouts]] for b in range(len(bounds))]
     return Resampled(answers, firsts)
-
-
-def _eos_ids(m: Model) -> List[int]:
-    ids = []
-    try:
-        from transformers import GenerationConfig
-        e = GenerationConfig.from_pretrained(m.path).eos_token_id
-        ids = list(e) if isinstance(e, (list, tuple)) else ([e] if e is not None else [])
-    except Exception:  # noqa: BLE001
-        pass
-    if m.tokenizer.eos_token_id is not None:
-        ids.append(m.tokenizer.eos_token_id)
-    return ids
 
 
 def _first_sentence(text: str) -> str:
@@ -143,14 +127,18 @@ def suppression(m: Model, tr: Trace, *, layers: Optional[Sequence[int]] = None) 
     layers = list(layers if layers is not None else
                   [l for l in range(spec.n_layers) if spec.missing(l, "attn_pattern") is None])
     S = len(tr.spans)
-    clean = torch.log_softmax(m.prompt(tr.ids)[:].logits, -1)
-    M = torch.zeros(S, S)
-    for j, sj in enumerate(tr.spans[:-1]):
+    clean = compute(m.prompt(tr.ids)[:].logits.float().log_softmax(-1))      # once, for every sentence
+
+    def divergence(sj: Span):
+        """KL(clean ‖ suppressed) at every token after sentence j: (T - stop,)."""
         p = m.prompt(tr.ids)
         p[sj.stop:][layers].attn_pattern.block_(range(sj.start, sj.stop))
-        sup = torch.log_softmax(p[sj.stop:].logits, -1)
-        kl = (clean[sj.stop:].exp() * (clean[sj.stop:] - sup)).sum(-1)       # (T - stop,)
-        kl = compute(kl).float().cpu()
+        sup, was = p[sj.stop:].logits.float().log_softmax(-1), clean[sj.stop:]
+        return (was.exp() * (was - sup)).sum(-1)
+
+    M = torch.zeros(S, S)
+    for j, sj in enumerate(tr.spans[:-1]):           # one a run: each holds whole rows of logits
+        kl = compute(divergence(sj))
         for i in range(j + 1, S):
             si = tr.spans[i]
             M[i, j] = kl[si.start - sj.stop:si.stop - sj.stop].mean()
@@ -169,15 +157,16 @@ def receiver_heads(m: Model, tr: Trace, *, layers: Optional[Sequence[int]] = Non
     S, H = len(tr.spans), spec.n_heads
     if S <= min_gap:
         raise ValueError(f"needs more than min_gap={min_gap} sentences")
-    p = m.prompt(tr.ids)
-    out = []
-    for l in layers:
-        A = compute(p[:][l].attn_pattern).float()                              # (query, head, key)
-        sent = torch.stack([A[s.start:s.stop].mean(0) for s in tr.spans])      # (S, H, T)
-        sent = torch.stack([sent[:, :, s.start:s.stop].mean(-1) for s in tr.spans], -1)  # (S_q, H, S_k)
-        for h in range(H):
-            v = torch.tensor([sent[j + min_gap:, h, j].mean() for j in range(S - min_gap)])
-            z = (v - v.mean()) / v.std().clamp_min(1e-12)
-            out.append((l, h, float(z.pow(4).mean())))
+    T, out = len(tr.ids), []
+    for group in batches(layers, at_once(T * H * T * 4)):         # a run for as many layers as fit
+        p = m.prompt(tr.ids)                                       # its own: its patterns go with it
+        for l, A in zip(group, compute([p[:][l].attn_pattern for l in group])):       # (query, head, key)
+            A = A.float()
+            sent = torch.stack([A[s.start:s.stop].mean(0) for s in tr.spans])      # (S, H, T)
+            sent = torch.stack([sent[:, :, s.start:s.stop].mean(-1) for s in tr.spans], -1)  # (S_q, H, S_k)
+            for h in range(H):
+                v = torch.tensor([sent[j + min_gap:, h, j].mean() for j in range(S - min_gap)])
+                z = (v - v.mean()) / v.std().clamp_min(1e-12)
+                out.append((l, h, float(z.pow(4).mean())))
     out.sort(key=lambda x: -x[2])
     return out[:top]

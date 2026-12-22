@@ -327,20 +327,33 @@ class Store:
         return out
 
     # -- one index from another ------------------------------------------------------------
-    def copy(self, src: int, dst: int, wanted: Callable[[CaptureKey, int], bool]) -> None:
-        """Give ``dst`` the index ``src`` has, for the versions ``wanted(ck,
-        time)``: lines of its own, pointing at the same vectors. Nothing is
-        copied but the index; what ``dst`` already has stays."""
+    def copy(self, src: int, dst: int,
+             wanted: Callable[[CaptureKey, int], Optional[Tuple[int, Optional[int]]]]) -> None:
+        """Give ``dst`` the index ``src`` has: lines of its own, pointing at the
+        same vectors. ``wanted(ck, time)`` says which time a version has in
+        ``dst`` and up to which token it is meant (None: all of it), or None
+        for one that is not. Nothing is copied but the index, except where
+        ``dst`` gets a part of a version, or adds it to one it has: those are
+        vectors of its own. What ``dst`` already has stays."""
         blocks, used = self._blocks, self._used
-        for _, ck, time in list(self._owned.get(src, ())):
-            if not wanted(ck, time):
+        for _, ck, was in list(self._owned.get(src, ())):
+            want = wanted(ck, was)
+            if want is None:
                 continue
+            time, end = want
+            c = blocks[(src, ck)].versions[was]
             t = blocks.get((dst, ck))
+            if end is not None:                          # its first tokens
+                n = c.positions.numel()
+                k = int(torch.searchsorted(c.positions, end))
+                if k < n or (t is not None and time in t.versions):
+                    if k:
+                        self.fill((dst, time), ck, c.positions[:k].clone(), c.rows[:k].clone())
+                    continue
             if t is None:
                 t = blocks[(dst, ck)] = Table()
             elif time in t.versions:
                 continue
-            c = blocks[(src, ck)].versions[time]
             t.versions[time] = Capture(c.positions, c.rows)
             self._hold(c.rows)
             vk = (dst, ck, time)

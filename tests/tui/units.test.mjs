@@ -187,7 +187,7 @@ function app(reply) {
   const a = new App({
     terminal: { write: (s) => term.write(s), size: () => [term.cols, 24] },
     backend: { send: (r) => { sent.push(r); if (reply) reply(r, a); }, interrupt: () => sent.push({ op: "interrupt" }) },
-    history: { COMMAND: [], INSTRUCT: [] }, colour: false, model: "tiny", onClose: (c) => closed.push(c),
+    history: { COMMAND: [], INSTRUCT: [], CHAT: [] }, colour: false, model: "tiny", onClose: (c) => closed.push(c),
   });
   a.onEvent({ t: "ready", name: "tiny", layers: 2, hidden: 8, engine: "E", device: "cpu" });
   const keys = (text) => a.onKeys([...text].map((ch) => ch === "\r" ? key("return") : ch === "\x1b" ? key("escape")
@@ -231,6 +231,34 @@ test("an unfinished block gets another line, and Ctrl+C clears, then leaves", ()
   assert.equal(sent.filter((r) => r.op === "run").length, 1);
 });
 
+test("messages of one conversation, and an answer that arrives without line breaks", () => {
+  const { a, term, sent, keys } = app();
+  keys("\x1b\x1b");
+  assert.equal(a.mode, "chat");
+  a.render();
+  assert.ok(term.lines.some((l) => l.startsWith("│ chat> a message: the model answers")));
+  keys("Hello\r");
+  assert.deepEqual(sent[0], { op: "run", mode: "chat", text: "Hello", width: 55, new: true, id: 1 });
+  a.onEvent({ t: "start", id: 1 });
+  const words = Array.from({ length: 30 }, (_, i) => `word${i}`).join(" ");
+  for (let i = 0; i < words.length; i += 7) a.onEvent({ t: "out", s: words.slice(i, i + 7), err: false });
+  a.render();
+  const live = term.lines.filter((l) => l.includes("word"));
+  assert.ok(live.length > 2 && live.at(-1).endsWith("word29"), "all of it can be read before the line ends");
+  a.onEvent({ t: "out", s: "\n", err: false });
+  a.onEvent({ t: "done", id: 1, quit: false, prompts: 1 });
+  a.render();
+  assert.equal(term.lines.filter((l) => l.includes("word")).map((l) => l.slice(4)).join(""), words);
+  keys("And?\r");
+  assert.equal(sent[1].new, false);                      // the same conversation
+  a.onEvent({ t: "start", id: 2 });
+  a.onEvent({ t: "done", id: 2, quit: false, prompts: 1 });
+  keys("\x1b\x1b\x1b");                                 // once around: another one
+  assert.equal(a.mode, "chat");
+  keys("Hi\r");
+  assert.equal(sent[2].new, true);
+});
+
 test("modes, prompts, completion and commands", () => {
   const { a, term, sent, keys } = app();
   keys("\x1b");
@@ -244,6 +272,8 @@ test("modes, prompts, completion and commands", () => {
   for (const line of ["> Hello there", "  ⎿ Hello there", "    ·    ·", "    prompts[0] · 2 tokens"])
     assert.ok(term.lines.includes(line), line);
   assert.ok(term.lines.at(-1).endsWith("1 prompt"));
+  keys("\x1b");
+  assert.equal(a.mode, "chat");
   keys("\x1b");
   assert.equal(a.mode, COMMAND);
   keys("p.res\t");

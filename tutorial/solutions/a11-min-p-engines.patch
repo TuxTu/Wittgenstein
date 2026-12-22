@@ -1,8 +1,8 @@
 diff --git a/docs/guide.md b/docs/guide.md
-index 283c3d9..f0b3705 100644
+index f552997..b8053dd 100644
 --- a/docs/guide.md
 +++ b/docs/guide.md
-@@ -300,9 +300,10 @@ never fed back), and `gen[:][-1].logits` row i predicts `gen.token_ids[i + 1]`.
+@@ -368,9 +368,10 @@ never fed back), and `gen[:][-1].logits` row i predicts `gen.token_ids[i + 1]`.
  Reading prompt positions next to a generation of the same version costs no
  extra forward. Sampling is greedy at temperature 0; otherwise from the tempered
  distribution, restricted by `top_k` (0: all tokens), `min_p` (the tokens at
@@ -17,7 +17,7 @@ index 283c3d9..f0b3705 100644
  `p.logprob()` the prompt's own tokens, each given the ones before it.
  
 diff --git a/witt/backends/sglang/__init__.py b/witt/backends/sglang/__init__.py
-index 5d6efac..4fbc133 100644
+index 81fbb2b..90c4b79 100644
 --- a/witt/backends/sglang/__init__.py
 +++ b/witt/backends/sglang/__init__.py
 @@ -38,14 +38,23 @@ from ..serving.store import ENV_STORE, Store
@@ -52,17 +52,17 @@ index 5d6efac..4fbc133 100644
      if s.seed is not None:
          out["sampling_seed"] = s.seed
      return out
-@@ -90,7 +99,7 @@ class SGLangBackend:
+@@ -98,7 +107,7 @@ class SGLangBackend:
          kwargs = dict(
              input_ids=[list(r.input_ids) for r in requests],
-             sampling_params=[{"max_new_tokens": r.max_new_tokens, "ignore_eos": True,
+             sampling_params=[{"max_new_tokens": r.max_new_tokens, **_ending(r),
 -                              **_sampling(r.sampling)} for r in requests],
 +                              **_sampling(r.sampling, self.deterministic)} for r in requests],
          )
          if any(r.sampling.seed is not None for r in requests) and not self.deterministic:
              raise BackendError("a seeded sample on SGLang needs its deterministic mode: "
 diff --git a/witt/backends/vllm/__init__.py b/witt/backends/vllm/__init__.py
-index a656f67..155a0f8 100644
+index 2a67b2b..2c8edbc 100644
 --- a/witt/backends/vllm/__init__.py
 +++ b/witt/backends/vllm/__init__.py
 @@ -38,13 +38,10 @@ from . import plugin

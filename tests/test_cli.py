@@ -1,5 +1,6 @@
 """The REPL (witt/cli): its parts without a terminal, then the whole of it in a
 pseudo-terminal whose screen the tests read (tests/vt.py)."""
+import io
 import os
 import random
 import re
@@ -14,6 +15,7 @@ from witt.cli.tokens import TokenView, pieces
 from witt.cli.width import clean, text_width, wrap
 
 import vt
+from conftest import made_to_say
 
 SGR = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -354,6 +356,99 @@ def test_any_sequence_of_changes_leaves_the_frame_on_the_terminal():
         shown(s, t)
 
 
+# -- CHAT mode --------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def model(model_name):
+    import witt
+    m = witt.load(model_name, device="cpu")
+    if getattr(m.tokenizer, "chat_template", None) is None:
+        pytest.skip("no chat template")
+    return m
+
+
+@pytest.fixture
+def session(model):
+    from witt.cli.session import Session
+    return Session(model, lambda view: None)
+
+
+def test_a_text_is_printed_as_its_tokens_arrive(tokenizer, capsys):
+    from witt.cli.session import Arriving
+    text = "Hello  world, 你好 🙂 naïve\n  done"
+    ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+    show, printed = Arriving(tokenizer), []
+    for k in range(1, len(ids) + 1):
+        show(ids[:k], end=k == len(ids))
+        printed.append(capsys.readouterr().out)
+    assert "".join(printed) == text and "\ufffd" not in "".join(printed)
+    assert len([p for p in printed if p]) > 8           # as it came, not at the end
+    ids = tokenizer("a\x1b[2Jb\r\n\tc\x07", add_special_tokens=False)["input_ids"]
+    Arriving(tokenizer)(ids, end=True)                  # nothing a model says controls the terminal
+    assert capsys.readouterr().out == "ab\n\tc\u2407"
+
+
+def test_chat_mode_keeps_one_conversation(session, capsys):
+    s = session
+    assert s.answer_tokens == 2048
+    s.answer_tokens = 6
+    s.reply("Hello there")
+    out = capsys.readouterr().out
+    c = s.prompts[0]
+    assert len(s.prompts) == 1 and [m["role"] for m in c.chat_messages] == ["user", "assistant"]
+    answer = c.chat_messages[1]["content"]
+    printed = "".join(x if x in "\n\t" else clean(x) for x in re.split(r"([\n\t])", answer))
+    assert answer and out.startswith(printed) and "[cut after 6 tokens: env.answer_tokens]" in out
+    s.reply("And then?")                                # the same conversation: one entry
+    assert len(s.prompts) == 1 and s.prompts[0] is not c and len(s.prompts[0].chat_messages) == 4
+    s.end_chat()
+    s.reply("Something else")
+    assert len(s.prompts) == 2 and len(s.prompts[1].chat_messages) == 2
+
+    before = s.prompts[1]                               # a turn that is interrupted changes nothing
+    real = s.model.executor.forward.execute
+
+    def interrupted(requests, **kw):
+        raise KeyboardInterrupt
+    s.model.executor.forward.execute = interrupted
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            s.reply("Wait")
+    finally:
+        s.model.executor.forward.execute = real
+    assert s.prompts[1] is before and "[this turn is not kept]" in capsys.readouterr().out
+    s.reply("Go on")
+    assert [m["content"] for m in s.prompts[1].chat_messages][::2] == ["Something else", "Go on"]
+
+
+def test_an_answer_that_ends_is_not_cut(session, capsys, monkeypatch):
+    """The answer is printed without the token it ended with, and without a note."""
+    s = session
+    m, tok, real = s.model, s.tokenizer, s.model.chat
+
+    def spoken(messages, **kw):
+        c = real(messages, **kw)
+        made_to_say(m, c, "The capital is Canberra.")
+        return c
+    monkeypatch.setattr(m, "chat", spoken)
+    s.reply("What is the capital of Australia?")
+    assert capsys.readouterr().out == "The capital is Canberra.\n"
+    c = s.prompts[0]
+    assert c.chat_messages[1]["content"] == "The capital is Canberra."
+    assert tok.decode(c.token_ids[c.assistant[0].start:c.assistant[0].stop]) == "The capital is Canberra."
+
+
+def test_chat_lines_without_a_terminal(model, capsys):
+    from witt.cli.repl import run_plain
+    from witt.cli.session import Session
+    script = ("env.answer_tokens = 4\nchat> Hello\nchat> And then?\n[len(p.chat_messages) for p in prompts]\n"
+              "chat> Something else\n> a prompt\nchat> A third\n[type(p).__name__ for p in prompts]\n")
+    run_plain(model, stdin=io.StringIO(script), width=80)
+    out = capsys.readouterr().out
+    assert "[4]\n" in out                               # two turns, one conversation
+    assert "['Chat', 'Chat', 'Prompt', 'Chat']\n" in out          # any other line ends it
+    assert Session.answer_tokens == 2048
+
+
 # -- the whole REPL, in a pseudo-terminal ----------------------------------------------
 posix = pytest.mark.skipif(os.name != "posix", reason="needs a pseudo-terminal")
 
@@ -394,6 +489,8 @@ def test_repl_session(repl):
     s.wait_for(at_prompt(">"))
     s.send("The capital of Australia is\r")
     s.wait_for("> The capital of Australia is\nThe capital of Australia is\n·  ·       ·  ·         ·\n>")
+    s.send("\x1b")
+    s.wait_for(at_prompt("chat>"))
     s.send("\x1b")
     s.wait_for(at_prompt(">>>"))
     # Activations are tensors; `with m:` is in force; a block spans lines.
@@ -483,13 +580,25 @@ def test_repl_inline_is_like_the_python_prompt(model_name, tmp_path):
         assert not s.screen.alternate                  # in the terminal as it is
         s.send("1 + 1\r")
         s.wait_for("\n>>> 1 + 1\n2\n>>>")
+        s.send("env.answer_tokens = 3\r")
+        s.wait_for(at_prompt(">>>"))
         s.send("\x1b")
         s.wait_for(at_prompt(">"))
         s.send("The capital of Australia is\r")
         s.wait_for("> The capital of Australia is\nThe capital of Australia is\n"
                    "·  ·       ·  ·         ·\n>")
+        s.send("\x1b")                                 # a conversation: two turns, one more prompt
+        s.wait_for(at_prompt("chat>"))
+        s.send("Hi\r")
+        s.wait_for("chat> Hi\n")
+        s.wait_for("[cut after 3 tokens: env.answer_tokens]\nchat>")
+        s.send("And?\r")
+        s.wait_for("chat> And?\n")
+        s.wait_for(lambda sc: at_prompt("chat>")(sc) and sc.text.count("[cut after 3 tokens") == 2)
         s.send("\x1b")
         s.wait_for(at_prompt(">>>"))
+        s.send("len(prompts), len(prompts[-1].user)\r")
+        s.wait_for("(2, 2)\n>>>")
         # Tab completes a module; the candidates show under the line until the next key.
         s.send("p = prompts[0]\r")
         s.wait_for(at_prompt(">>>"))
@@ -535,8 +644,8 @@ def test_repl_inline_is_like_the_python_prompt(model_name, tmp_path):
             pass
     import json
     saved = json.loads(history.read_text())
-    assert saved["INSTRUCT"] == ["The capital of Australia is"]
-    assert saved["COMMAND"][:2] == ["1 + 1", "p = prompts[0]"] and "q" in saved["COMMAND"]
+    assert saved["INSTRUCT"] == ["The capital of Australia is"] and saved["CHAT"] == ["Hi", "And?"]
+    assert saved["COMMAND"][0] == "1 + 1" and {"p = prompts[0]", "q"} <= set(saved["COMMAND"])
 
 
 def test_repl_without_a_terminal(model_name):
@@ -551,12 +660,14 @@ def test_repl_without_a_terminal(model_name):
               "\n"
               "inspect(q)\n"
               "prompts = 3\n"
+              "generate('hi there', 2)\n"
               "q\n")
     out = subprocess.run([sys.executable, "-m", "witt", model_name], input=script, text=True,
                          capture_output=True, timeout=300, cwd=root,
                          env={**os.environ, **repl_env(COLUMNS="80")})
     assert out.returncode == 0, out.stderr
-    assert "The capital of Australia is\n·  ·       ·  ·         ·\n" in out.stdout
+    assert "\n> The capital of Australia is\nThe capital of Australia is\n·  ·       ·  ·         ·\n" in out.stdout
+    assert re.search(r">>> generate\('hi there', 2\)\n['\"]hi there", out.stdout)
     assert ">>> len(prompts)\n1\n" in out.stdout
     assert "hi there\n· ·\n" in out.stdout
     assert "NameError: Cannot reassign protected variable 'prompts'" in out.stderr

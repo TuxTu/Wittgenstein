@@ -2,6 +2,8 @@
 takes and returns, where mistakes are reported, PyTorch's own gradient
 interface, and the model's helpers. Each test is one rule a user can rely on
 (docs/guide.md). What makes an activation a tensor is in test_tensor.py."""
+import json
+
 import pytest
 import torch
 
@@ -417,3 +419,33 @@ def test_the_scope_is_per_thread(fm):
                 seen.append("none")
         t = threading.Thread(target=other); t.start(); t.join()
     assert seen == ["none"]
+
+
+# -- a checkpoint with its own code ------------------------------------------------------
+
+def test_a_checkpoint_with_its_own_code_runs_only_when_trusted(tmp_path, monkeypatch, tokenizer):
+    import transformers.dynamic_module_utils as dynamic
+    from transformers import LlamaConfig, LlamaForCausalLM
+    monkeypatch.setattr(dynamic, "HF_MODULES_CACHE", str(tmp_path / "modules"))
+    path = tmp_path / "checkpoint"
+    torch.manual_seed(0)
+    LlamaForCausalLM(LlamaConfig(vocab_size=len(tokenizer), hidden_size=32, intermediate_size=64,
+                                 num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2)
+                     ).save_pretrained(path)
+    tokenizer.save_pretrained(path)
+    plain = witt.load(str(path), device="cpu")
+    want = plain.prompt("Hello there")[:][1].resid_post.cpu()
+
+    (path / "own.py").write_text(
+        "from transformers import LlamaConfig, LlamaForCausalLM\n"
+        "class OwnConfig(LlamaConfig):\n    model_type = 'own'\n"
+        "class OwnForCausalLM(LlamaForCausalLM):\n    config_class = OwnConfig\n")
+    config = json.loads((path / "config.json").read_text())
+    config.update(model_type="own", architectures=["OwnForCausalLM"],
+                  auto_map={"AutoConfig": "own.OwnConfig", "AutoModelForCausalLM": "own.OwnForCausalLM"})
+    (path / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="trust_remote_code=True"):
+        witt.load(str(path), device="cpu")
+    own = witt.load(str(path), device="cpu", trust_remote_code=True)
+    assert type(own.engine.model).__name__ == "OwnForCausalLM"
+    assert torch.equal(own.prompt("Hello there")[:][1].resid_post.cpu(), want)

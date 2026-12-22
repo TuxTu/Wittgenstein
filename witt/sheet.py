@@ -275,24 +275,47 @@ class Filing:
                 self.store.drop(number)
             self.store.drop(sheet.number)
 
-    def copy(self, src: Prompt, dst: Prompt) -> None:
+    def copy(self, src: Prompt, dst: Prompt, shared: Optional[int] = None,
+             times: Optional[Dict[int, int]] = None, run: Optional[Tuple[int, Optional[str]]] = None) -> None:
         """A clone starts with its parent's index, as far as it can read it:
         at each layer the versions of the state it was made from, pointing at
         the same vectors. Its own references start at that state, and a later
         edit of its own only takes units away from these versions, so it can
         never ask for an older one. Nothing is computed or copied; from here on
         each adds to its own index, and a vector goes when the last index
-        pointing at it does."""
-        sheet, now, times = src.sheet, len(dst.patches), {}
-        if sheet is None:
+        pointing at it does.
+
+        A prompt that only begins as its parent does (``shared``: its first
+        tokens, that many) gets the index of those tokens; its edits may be
+        counted differently (``times``: the parent's to its own). If it goes on
+        with what a generation of its parent produced (``run``: that
+        generation's version and name), that generation's index is one it
+        starts with too. Not what depends on the tokens after them: an
+        attention pattern is as wide as the run, the score of a next token
+        needs that token, and see ``ModelSpec.rope_by_length``."""
+        sheet, now = src.sheet, len(dst.patches)
+        if sheet is None or (shared is not None and self.spec.rope_by_length):
             return
+        mine = sheet_of(dst)
+        states = sheet if shared is None else mine       # a clone's edits are its parent's
+        readable: Dict[int, set] = {}                    # layer -> the times of its state
 
-        def readable(ck: CaptureKey, time: int) -> bool:
-            if ck.layer not in times:
-                times[ck.layer] = {t for _, t in sheet.filed(now, ck.layer, self._prompts, self.spec)}
-            return time in times[ck.layer]
+        def wanted(ck: CaptureKey, time: int) -> Optional[Tuple[int, Optional[int]]]:
+            end = shared
+            if shared is not None:
+                if ck.module in TORCH_ONLY_MODULES:
+                    return None
+                if ck.transform is not None and ck.transform.needs_next_token:
+                    end -= 1
+                time = times.get(time)
+            if ck.layer not in readable:
+                readable[ck.layer] = {t for _, t in states.filed(now, ck.layer, self._prompts, self.spec)}
+            return (time, end) if time in readable[ck.layer] else None
 
-        self.store.copy(sheet.number, sheet_of(dst).number, readable)
+        self.store.copy(sheet.number, mine.number, wanted)
+        produced = None if run is None else sheet.runs.get(run)
+        if produced is not None:
+            self.store.copy(produced, mine.number, wanted)
 
     # -- what a generation produced ------------------------------------------------------
     def sample(self, p: Prompt, key: StateKey) -> Optional[Sample]:

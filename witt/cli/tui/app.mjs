@@ -1,21 +1,24 @@
-// The interface: two modes over one session, as in the Python REPL.
+// The interface: three modes over one session, as in the Python REPL.
 //
-//   >>>   COMMAND    Python, in a namespace with the model and the stored prompts
-//   >     INSTRUCT   a text, stored as a prompt and shown token by token
+//   >>>    COMMAND    Python, in a namespace with the model and the stored prompts
+//   >      INSTRUCT   a text, stored as a prompt and shown token by token
+//   chat>  CHAT       a message, answered by the model; the conversation is stored too
 //
-// ESC switches between them. The session lives in another process (backend.mjs);
+// ESC goes from one to the next. The session lives in another process (backend.mjs);
 // this file turns keys into requests and events into rows.
 
 import { COMPLETE, EXIT, Editor, INTERRUPT, REDRAW, SUBMIT, SWITCH, commonPrefix } from "./editor.mjs";
 import { Live, box, columns, layoutInput, outputRows, row, theme, windowed } from "./render.mjs";
 import { clean, fit, textWidth, wrap } from "./width.mjs";
 
-export const COMMAND = "command", INSTRUCT = "instruct";
-const NAME = { [COMMAND]: "COMMAND", [INSTRUCT]: "INSTRUCT" };
-const LABEL = { [COMMAND]: [">>> ", "... "], [INSTRUCT]: ["> ", "  "] };
+export const COMMAND = "command", INSTRUCT = "instruct", CHAT = "chat";
+const NEXT = { [COMMAND]: INSTRUCT, [INSTRUCT]: CHAT, [CHAT]: COMMAND };
+const NAME = { [COMMAND]: "COMMAND", [INSTRUCT]: "INSTRUCT", [CHAT]: "CHAT" };
+const LABEL = { [COMMAND]: [">>> ", "... "], [INSTRUCT]: ["> ", "  "], [CHAT]: ["chat> ", "      "] };
 const PLACEHOLDER = {
   [COMMAND]: "p = prompts[-1];  p[-1][3].resid_post.norm()",
   [INSTRUCT]: "a prompt, stored and shown token by token",
+  [CHAT]: "a message: the model answers",
 };
 
 export const COMMANDS = [
@@ -23,7 +26,7 @@ export const COMMANDS = [
   ["/prompts", "the stored prompts"],
   ["/vars", "your variables"],
   ["/struct", "the model's structure"],
-  ["/mode", "switch between COMMAND and INSTRUCT"],
+  ["/mode", "the next mode: COMMAND, INSTRUCT, CHAT"],
   ["/clear", "clear the screen"],
   ["/exit", "leave"],
 ];
@@ -32,10 +35,12 @@ const HELP = `\
 Modes
   >>>  COMMAND    Python, with the model as m and the stored prompts as prompts
   >    INSTRUCT   a text: stored as a prompt and shown token by token
+  chat> CHAT      a message, answered by the model; the conversation is one of
+                  prompts, and ends when the mode is left
 
 Keys
-  Esc, Shift+Tab     switch mode
-  Enter              run the command / store the prompt
+  Esc, Shift+Tab     the next mode
+  Enter              run the command / store the prompt / send the message
   Alt+Enter, Ctrl+J  a line break (a Python block continues by itself)
   Tab                complete a name: p[-1][3].res<Tab>
   Up, Down           history
@@ -54,7 +59,7 @@ In COMMAND mode
 
 export class App {
   /** `terminal`: {write, size}. `backend`: {send, interrupt, stop}. `history`:
-   *  {COMMAND: [], INSTRUCT: []}. `onClose(code)` is called once, at the end. */
+   *  {COMMAND: [], INSTRUCT: [], CHAT: []}. `onClose(code)` is called once, at the end. */
   constructor({ terminal, backend, history, mode = COMMAND, colour = true, legacy = false,
                 model = "", onClose = () => {} }) {
     this.terminal = terminal;
@@ -65,8 +70,10 @@ export class App {
     this.editors = {
       [COMMAND]: new Editor(history.COMMAND, true),
       [INSTRUCT]: new Editor(history.INSTRUCT, false),
+      [CHAT]: new Editor(history.CHAT, false),
     };
     this.mode = mode;
+    this.fresh = true;                  // the next message starts a conversation
     this.phase = "loading";             // loading, idle, waiting, running, asking, closed
     this.model = model;
     this.info = null;
@@ -99,7 +106,12 @@ export class App {
   }
 
   paint(mode = this.mode) {
-    return mode === COMMAND ? this.t.command : this.t.instruct;
+    return this.t[mode];
+  }
+
+  next() {
+    this.mode = NEXT[this.mode];
+    this.fresh = true;
   }
 
   // -- drawing -----------------------------------------------------------------------
@@ -126,8 +138,9 @@ export class App {
     const rows = [];
     let at = null;
     const partial = this.shown();
-    if (partial) rows.push(row("    " + (this.partial.err ? t.error : (s) => s)(fit(clean(partial), width - 4)),
-                               Math.min(textWidth(clean(partial)), width - 4) + 4));
+    if (partial)                         // its last rows: all of it goes to the transcript when it ends
+      for (const line of wrap(clean(partial), width - 4).slice(-Math.max(height - 4, 1)))
+        rows.push(row("    " + (this.partial.err ? t.error : (s) => s)(line), textWidth(line) + 4));
     if (this.phase === "loading" || this.phase === "running") {
       const seconds = Math.floor((Date.now() - this.started) / 1000);
       const what = this.phase === "loading" ? `Loading ${this.model}…` : "Running…";
@@ -198,7 +211,7 @@ export class App {
       t.border("╭" + "─".repeat(inner + 2) + "╮"),
       line(title, t.bold), line(facts, t.dim),
       t.border("╰" + "─".repeat(inner + 2) + "╯"),
-      "  " + t.dim(fit("esc switches COMMAND (>>>) and INSTRUCT (>) · /help for more", width - 2)),
+      "  " + t.dim(fit("esc: COMMAND (>>>), INSTRUCT (>), CHAT (chat>) · /help for more", width - 2)),
       "",
     ]);
   }
@@ -406,7 +419,7 @@ export class App {
     const action = editor.handle(str, key);
     if (action !== COMPLETE) this.hints = [];
     if (action === SUBMIT) this.submit();
-    else if (action === SWITCH) this.mode = this.mode === COMMAND ? INSTRUCT : COMMAND;
+    else if (action === SWITCH) this.next();
     else if (action === EXIT) this.close(0);
     else if (action === REDRAW) this.clear();
     else if (action === COMPLETE) this.complete();
@@ -454,7 +467,12 @@ export class App {
     const slash = COMMANDS.some(([name]) => name === word);
     if (slash || (mode === COMMAND && word.startsWith("/"))) return this.slash(word);
     const echo = this.echo(first, more, mode === COMMAND ? text.replace(/\s+$/, "") : text, this.paint());
-    this.send({ op: "run", mode, text, width: this.width - 4 }, echo);
+    const request = { op: "run", mode, text, width: this.width - 4 };
+    if (mode === CHAT) {
+      request.new = this.fresh;
+      this.fresh = false;
+    }
+    this.send(request, echo);
   }
 
   slash(word) {
@@ -467,7 +485,7 @@ export class App {
     if (word === "/help") local(outputRows(this.t, HELP.split("\n"), this.width, true));
     else if (word === "/mode") {
       editor.set("");
-      this.mode = this.mode === COMMAND ? INSTRUCT : COMMAND;
+      this.next();
     } else if (word === "/clear") {
       editor.set("");
       this.clear();

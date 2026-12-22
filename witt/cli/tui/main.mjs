@@ -1,18 +1,20 @@
 #!/usr/bin/env node
 // witt, in the terminal:  node main.mjs [model] [--python PYTHON] [--engine E]
-// [--device D] [--instruct]. Started by `witt --tui`, or directly. It needs
-// Node.js 18 or later and nothing else; the session is a Python process.
+// [--device D] [--trust-remote-code] [--instruct | --chat]. Started by
+// `witt --tui`, or directly. It needs Node.js 18 or later and nothing else; the
+// session is a Python process.
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
-import { App, COMMAND, INSTRUCT } from "./app.mjs";
+import { App, CHAT, COMMAND, INSTRUCT } from "./app.mjs";
 import { Backend } from "./backend.mjs";
 
 const DEFAULT_MODEL = "Qwen/Qwen3-0.6B";
-const USAGE = `usage: witt-tui [model] [--python PYTHON] [--engine torch|sglang|vllm] [--device DEVICE] [--instruct]
+const USAGE = `usage: witt-tui [model] [--python PYTHON] [--engine torch|sglang|vllm] [--device DEVICE]
+                [--trust-remote-code] [--instruct | --chat]
 
 Inspect and edit the hidden states of a language model, interactively.
 
@@ -21,12 +23,15 @@ Inspect and edit the hidden states of a language model, interactively.
   --python     the Python that has witt installed (default: $WITT_PYTHON,
                else python3, on Windows python); may hold arguments: "py -3.12"
   --engine     torch (default), sglang or vllm
-  --device     cuda, cpu or auto (torch engine)
-  --instruct   start in INSTRUCT mode`;
+  --device     cuda, mps, cpu or auto (torch engine)
+  --trust-remote-code
+               run the Python code a checkpoint brings along for its model
+  --instruct   start in INSTRUCT mode
+  --chat       start in CHAT mode`;
 
 function parse(argv) {
   const options = { model: "", python: process.env.WITT_PYTHON || (process.platform === "win32" ? "python" : "python3"),
-                    engine: "torch", device: "", instruct: false };
+                    engine: "torch", device: "", trust: false, mode: COMMAND };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const value = () => {
@@ -42,7 +47,9 @@ function parse(argv) {
     } else if (flag === "--python") options.python = value();
     else if (flag === "--engine") options.engine = value();
     else if (flag === "--device") options.device = value();
-    else if (flag === "--instruct") options.instruct = true;
+    else if (flag === "--trust-remote-code") options.trust = true;
+    else if (flag === "--instruct") options.mode = INSTRUCT;
+    else if (flag === "--chat") options.mode = CHAT;
     else if (arg.startsWith("-")) throw new Error(`unknown option ${arg}`);
     else if (!options.model) options.model = arg;
     else throw new Error(`one model, not also ${arg}`);
@@ -57,7 +64,7 @@ function historyPath() {
 }
 
 function loadHistory() {
-  const history = { COMMAND: [], INSTRUCT: [] };
+  const history = { COMMAND: [], INSTRUCT: [], CHAT: [] };
   try {
     const saved = JSON.parse(fs.readFileSync(historyPath(), "utf8"));
     for (const mode of Object.keys(history))
@@ -72,7 +79,8 @@ function saveHistory(history, keep = 1000) {
   const file = historyPath();
   if (!file) return;
   try {
-    fs.writeFileSync(file, JSON.stringify({ COMMAND: history.COMMAND.slice(-keep), INSTRUCT: history.INSTRUCT.slice(-keep) }));
+    fs.writeFileSync(file, JSON.stringify(Object.fromEntries(
+      Object.entries(history).map(([mode, lines]) => [mode, lines.slice(-keep)]))));
   } catch {
     // not worth failing for
   }
@@ -107,6 +115,7 @@ async function main() {
   const history = loadHistory();
   const args = [options.model, "--engine", options.engine];
   if (options.device) args.push("--device", options.device);
+  if (options.trust) args.push("--trust-remote-code");
   let app = null, restored = false;
   const restore = () => {
     if (restored) return;
@@ -130,7 +139,7 @@ async function main() {
     app = new App({
       terminal: { write: (s) => stdout.write(s), size: () => [stdout.columns || 80, stdout.rows || 24] },
       backend, history, model: options.model,
-      mode: options.instruct ? INSTRUCT : COMMAND,
+      mode: options.mode,
       colour: !("NO_COLOR" in process.env),
       legacy: process.platform === "win32" && !process.env.WT_SESSION && !process.env.TERM_PROGRAM,
       onClose: (code) => {

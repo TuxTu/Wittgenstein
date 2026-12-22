@@ -46,6 +46,14 @@ def _sampling(s: Sampling) -> dict:
     return out
 
 
+def _ending(r: BackendRequest) -> dict:
+    """Where a generation ends: after its last token, or at one of ``stop``. The
+    stop token is returned with the others. (With ``ignore_eos`` SGLang looks
+    at no stop token; without it, at its own end-of-sequence ids too.)"""
+    return {"ignore_eos": False, "stop_token_ids": list(r.stop), "no_stop_trim": True} if r.stop \
+        else {"ignore_eos": True}
+
+
 class SGLangBackend:
     """``graph_sites``: sites whose add-edits and reads stay inside SGLang's decode
     CUDA graphs, e.g. ``{"resid_post": "all"}`` or ``{"resid_post": [12, 20]}``
@@ -84,7 +92,7 @@ class SGLangBackend:
         calls = client.prepare(requests, self.spec)
         kwargs = dict(
             input_ids=[list(r.input_ids) for r in requests],
-            sampling_params=[{"max_new_tokens": r.max_new_tokens, "ignore_eos": True,
+            sampling_params=[{"max_new_tokens": r.max_new_tokens, **_ending(r),
                               **_sampling(r.sampling)} for r in requests],
         )
         if any(r.sampling.seed is not None for r in requests) and not self.deterministic:

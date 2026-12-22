@@ -389,6 +389,8 @@ GREEDY = Sampling()
 @dataclass(frozen=True)
 class Run:
     """Execute a prompt at a version. ``max_new_tokens=0`` runs only the prefill.
+    ``stop``: token ids that end the generation; it then has at most
+    ``max_new_tokens`` tokens, the one it stopped at included.
 
     ``id`` names a generation: each named run is its own sample, executed once
     and then fixed. Unnamed runs share the prompt version's one state.
@@ -399,5 +401,6 @@ class Run:
     max_new_tokens: int = 0
     id: Optional[str] = field(default=None, kw_only=True)
     sampling: Sampling = field(default=GREEDY, kw_only=True)
+    stop: Tuple[int, ...] = field(default=(), kw_only=True)
     latent: int = field(default=0, kw_only=True)     # the first `latent` inputs are the model's own states
     latent_from: Optional[Tuple[int, str]] = field(default=None, kw_only=True)   # (layer, module) they come from

@@ -394,3 +394,65 @@ def test_patching_keeps_a_patched_corrupt_run(m):
     v[-1][l].resid_post = c[-1][l].resid_post
     assert abs(float(res.patched[0, 0]) - float(witt.compute(metric(v)))) < 1e-4
     assert v.version == k.version + 1                            # the noise came along
+
+
+# -- helpers over many items: one batch in memory ----------------------------------------------
+
+def test_dataset_helpers_keep_one_batch(m, tmp_path):
+    """Whatever the number of items: a batch's prompts, and what the store kept
+    of them, are gone when the next batch runs."""
+    import gc
+    from witt.methods.diffing import _rows
+    from witt.methods.probes import Probe
+    texts, l, store = [f"Item number {i} of a small dataset" for i in range(12)], at(m.spec, 0.5), m.executor.store
+    probe = Probe(torch.ones(m.d_model), 0.0)
+    longest = max(len(m.prompt(t)) for t in texts)
+    one = m.d_model * torch.empty(0, dtype=m.dtype).element_size()
+    seen, real = [], m.executor.evaluate
+
+    def spy(*args, **kw):
+        out = real(*args, **kw)
+        seen.append((len(m._live) - alive, store.nbytes - kept))
+        return out
+
+    m.executor.evaluate = spy
+    try:
+        for helper in (lambda: mean_activations(m, texts, where=slice(None), layers=[l], batch=3),
+                       lambda: token_rows(m, texts, range(12), layer=l, batch=3),
+                       lambda: probe.score_texts(m, texts, layer=l, batch=3),
+                       lambda: _rows(m, texts, l, [0, 1], "resid_post", 3),
+                       lambda: collect(m, texts, {"h": lambda p: p[:, l].resid_post}, str(tmp_path), batch=3)):
+            gc.collect()
+            alive, kept = len(m._live), store.nbytes
+            del seen[:]
+            helper()
+            assert len(seen) == 4 and max(n for n, _ in seen) == 3
+            assert max(b for _, b in seen) <= 3 * longest * one
+    finally:
+        m.executor.evaluate = real
+
+
+def test_a_batch_is_released_before_its_values_are_used(m):
+    from witt.methods.batches import per_batch
+    alive, mine = len(m._live), m.prompt("The caller's own prompt")
+    items = ["One text", mine, [5, 6, 7]]
+    for values in per_batch(m, items, 1, lambda p: (p[-1][0].resid_post, len(p))):
+        ((h, n),) = values                                   # the structure ``read`` gave, computed
+        assert h.shape == (m.d_model,) and isinstance(n, int)
+        assert len(m._live) == alive + 1                     # the caller's alone
+
+
+def test_receiver_heads_reads_as_many_layers_a_run_as_fit(m, monkeypatch):
+    if m.spec.attn_layers is not None:
+        pytest.skip("hybrid attention: the helper covers the softmax layers only")
+    tr = trace(m, QUESTION, " One thing. Then another thing. A third one. And a fourth. The last of them.")
+    calls, real, results, runs = [], m._evaluate, [], []
+    monkeypatch.setattr(m, "_evaluate", lambda *a, **k: (calls.append(1), real(*a, **k))[1])
+    for budget in (1, 1 << 30):
+        monkeypatch.setattr("witt.methods.batches.AT_ONCE_BYTES", budget)
+        del calls[:]
+        results.append(receiver_heads(m, tr, min_gap=2, top=6))
+        runs.append(len(calls))
+    assert runs == [m.n_layers, 1]
+    assert [(l, h) for l, h, _ in results[0]] == [(l, h) for l, h, _ in results[1]]
+    assert torch.allclose(*(torch.tensor([k for *_, k in r]) for r in results), atol=1e-3)

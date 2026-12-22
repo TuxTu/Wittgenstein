@@ -108,7 +108,7 @@ Every Python module is covered by at least one assignment:
 | module | assignment |
 |---|---|
 | `witt/ir.py`, `witt/core/sites.py`, `witt/errors.py` | A01 |
-| `witt/frontend/ref.py`, `address.py`, `roots.py`, `group.py`, `chat.py`, `interop.py` | A02 |
+| `witt/frontend/ref.py`, `address.py`, `roots.py`, `group.py`, `chat.py`, `carry.py`, `interop.py` | A02 |
 | `witt/compile.py` (plan) | A03 |
 | `witt/compile.py` (lower), `witt/wire.py`, `witt/packing.py` | A04 |
 | `witt/edits.py`, `witt/lowrank.py`, `witt/sae.py` | A05 |

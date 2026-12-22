@@ -1,8 +1,8 @@
 diff --git a/docs/guide.md b/docs/guide.md
-index 0b2fb99..c517e39 100644
+index 3464f79..66727f1 100644
 --- a/docs/guide.md
 +++ b/docs/guide.md
-@@ -510,6 +510,7 @@ g[0]                                    # one member: a prompt
+@@ -525,6 +525,7 @@ g[0]                                    # one member: a prompt
  c = m.chat([{"role": "user", "content": "Is Canberra the capital?"}])
  c[c.user[0]][10].resid_post             # every token of the user message
  c[c.user[0][-1]][10].resid_post         # its last token
@@ -11,23 +11,23 @@ index 0b2fb99..c517e39 100644
  
  A group read that would be ragged across members is an error, never padding;
 diff --git a/witt/frontend/chat.py b/witt/frontend/chat.py
-index 8f3cad0..18c7eb4 100644
+index 2d40757..b7a9cd1 100644
 --- a/witt/frontend/chat.py
 +++ b/witt/frontend/chat.py
-@@ -29,7 +29,7 @@ class Chat(Prompt):
-         enc = tok(text, add_special_tokens=False, return_offsets_mapping=True)
+@@ -50,7 +50,7 @@ class Chat(Prompt):
          super().__init__(model, enc["input_ids"], text)
-         self.chat_messages = [dict(m) for m in messages]
+         self.chat_messages: List[Dict[str, Any]] = [dict(m) for m in messages]
+         self._template, self._asks = template_kwargs, add_generation_prompt
 -        offsets = enc["offset_mapping"]
 +        offsets = self._char_offsets = [tuple(o) for o in enc["offset_mapping"]]   # find() reuses them
+         #: of each message, the span of its content (None: the template left it out or rewrote it)
          self.messages: List[Optional[Span]] = []
-         cursor = 0
-         for m in messages:
+         for m, (reasoning, content) in zip(messages, _find(text, messages, render)):
 diff --git a/witt/frontend/roots.py b/witt/frontend/roots.py
-index 81e87e7..ae758cf 100644
+index 6883f29..a617655 100644
 --- a/witt/frontend/roots.py
 +++ b/witt/frontend/roots.py
-@@ -132,6 +132,8 @@ class Prompt(Root):
+@@ -136,6 +136,8 @@ class Prompt(Root):
      """A tokenized input and the edits made to its run: the root of its hidden
      states' addresses."""
  
@@ -36,7 +36,7 @@ index 81e87e7..ae758cf 100644
      def __init__(self, model, token_ids: List[int], text: Optional[str] = None):
          """``token_ids``: a list of ints, owned by the prompt from now on
          (``Model.prompt`` checks what a caller passes)."""
-@@ -177,6 +179,46 @@ class Prompt(Root):
+@@ -181,6 +183,46 @@ class Prompt(Root):
          from ..sheet import sheet_of
          return sheet_of(self._ir_prompt).describe()
  

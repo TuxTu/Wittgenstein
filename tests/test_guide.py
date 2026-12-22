@@ -70,6 +70,14 @@ def test_guide_examples_run(fm):
     p[witt.ALL][l].resid_post += v
     assert gen.logprob().shape == (6,)
 
+    # 4. where it ends; a token at a time
+    gen = p.generate(12, stop=True)
+    assert 1 <= len(gen.token_ids) <= 12 and len(p.generate(12, stop="</think>").token_ids) <= 12
+    q2 = p.step()
+    q2[-1][l].resid_post += v
+    q2 = q2.step()
+    assert len(q2) == len(p) + 2 and len(q2.edits) == len(p.edits) + 1
+
     # 4. monitoring while it runs
     g = p.generate(8)
     u = torch.randn(d)
@@ -79,6 +87,16 @@ def test_guide_examples_run(fm):
     assert len(evs) == 7 and mon.values["score"].shape == (7,)
     hits = witt.monitor(g, when=lambda ev: float(ev["score"]) > 0, score=score).run()
     assert all(float(ev["score"]) > 0 for ev in hits)
+    g = p.generate(8, stop=True)
+    mon = witt.monitor(g, score=lambda g: g[:][l2].resid_post @ u)
+    assert len(mon.run()) == len(g.token_ids) - 1 == len(mon.values["score"])
+    gg = m.prompts(["The capital of France is", "One"]).generate(8, stop=True)
+    mon = witt.monitor(gg, size=lambda g: g[:][l].resid_post.norm(dim=-1))
+    mon.run()
+    assert [len(x) for x in mon.values["size"]] == [len(i) - 1 for i in gg.token_ids]
+    pieces = []
+    witt.monitor(p.generate(5)).run(lambda ev: pieces.append(ev.piece))
+    assert len(pieces) == 4
 
     # 5. gradients: PyTorch's
     w = torch.zeros(d, requires_grad=True)
@@ -107,6 +125,17 @@ def test_guide_examples_run(fm):
     grp[:][witt.GEN][l].resid_post += v
     grp[:][-1][l].resid_post = torch.zeros(2, d)
     assert grp[:][-1].logits.topk(5).values.shape == (2, 5)
+    if getattr(m.tokenizer, "chat_template", None):      # 6. a conversation
+        c = m.chat([{"role": "user", "content": "Is Canberra the capital?"}])
+        assert c[c.user[0]][l].resid_post.shape == (len(c.user[0]), d) and c[c.user[0][-1]][l].resid_post.shape == (d,)
+        c[c.user[0]][l].resid_post *= 0.5
+        g = c.generate(10, stop=True)
+        c = c.add_assistant(g).add_user("Sure?").add_assistant("Yes.", reasoning_content="It is.")
+        a = c.assistant[-1]
+        assert c[a.reasoning][l].resid_post.shape == (len(a.reasoning), d)
+        c = c.add_user("And of Peru?")
+        assert c.assistant[-1].reasoning is None and len(c.edits) == 1
+        assert c.add_system("Be brief.").add({"role": "user", "content": "Go on."}).token_ids
 
     # 7. moving less data
     basis = torch.linalg.qr(torch.randn(d, 4))[0].T

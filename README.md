@@ -31,12 +31,19 @@ loss.backward()                                     # w.grad
 gen = p.generate(64)
 for ev in witt.monitor(gen, when=" Paris", h=gen[:][20].resid_post):
     print(ev.step, ev.piece, ev["h"].norm())        # reported while the engine generates
+
+c = m.chat([{"role": "user", "content": "Is Canberra the capital?"}])
+c = c.add_assistant(c.generate(4000, stop=True))    # the answer, up to its end
+c[c.assistant[0].reasoning][20].resid_post          # the states of its reasoning,
+c[c.assistant[0]][20].resid_post += 4 * v           # and of the answer itself, steered
+print(c.add_user("Since when?").generate(500, stop=True).text)      # the edit stays on those tokens
 ```
 
 **Interactive:** `python -m witt MODEL` opens a REPL with the model loaded: type
-a prompt to see its tokens, then read and edit its activations in Python
-([docs/cli.md](docs/cli.md)). Linux, macOS and Windows. `--tui` gives the same session an
-input box, a command menu and a running indicator, in Node.js.
+a prompt to see its tokens, or talk to the model, then read and edit the
+activations in Python ([docs/cli.md](docs/cli.md)). Linux, macOS and Windows.
+`--tui` gives the same session an input box, a command menu and a running
+indicator, in Node.js.
 
 **Read first:** [docs/guide.md](docs/guide.md) (the user guide). Worked examples,
 one per research workflow, run on any supported model:
@@ -102,9 +109,9 @@ pip install -e .
 ```
 
 That is all the PyTorch engine needs (`witt.load(model, engine="torch")`), on a
-GPU or the CPU. For a serving engine, install this package in the environment
-that has SGLang or vLLM; the versions it is tested with are under
-[Status](#status).
+CUDA GPU, an Apple GPU or the CPU: it takes the first of these there is. For a
+serving engine, install this package in the environment that has SGLang or vLLM;
+the versions it is tested with are under [Status](#status).
 
 ## Setup on Berzelius
 
@@ -169,8 +176,12 @@ torch.compile) and the prefix cache off.
   composable, versioned per prompt, and differentiable where their values
   require grad.
 * **Generation** with reads and edits at generated positions, top-p / top-k
-  sampling, CUDA-graph-resident steering, and continuous thoughts (the model's
-  own states fed back as inputs, `latent=k`).
+  sampling, to a fixed length or up to an end token (`stop`), all at once or a
+  token at a time (`p.step()`), CUDA-graph-resident steering, and continuous
+  thoughts (the model's own states fed back as inputs, `latent=k`).
+* **Conversations:** a chat goes on message by message; the tokens of every
+  message and of the reasoning behind an answer are spans; edits stay on their
+  tokens, and what was computed of them is kept.
 * **Monitoring:** any read of a generation reported position by position while
   the engine generates, with the token there, filtered by token, text or any
   test of the values (`witt.monitor`).
@@ -188,7 +199,9 @@ torch.compile) and the prefix cache off.
 
 * **Engines:** SGLang 0.5.22 and vLLM 0.32.0 (single GPU and tensor parallel;
   CUDA-graph-resident steering on both), transformers 5.19 (one GPU, several
-  GPUs, or CPU).
+  GPUs, or CPU). On an Apple GPU the PyTorch engine has not been run yet: that
+  every operation it uses exists there is checked against PyTorch's own list
+  (`tests/test_apple.py`).
 * **Architectures:** every SGLang model built on stage boundaries (Llama, Mistral,
   Qwen2/3, Qwen-MoE, Mixtral, DeepSeek MLA, GPT-OSS, Qwen3-Next, and about 120
   more files), plus Gemma 1/2/3, GPT-2 and OLMo 2 through the architecture table.

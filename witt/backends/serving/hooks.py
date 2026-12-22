@@ -13,6 +13,7 @@ before the call; reads take the stream from the call's output.
 """
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -139,6 +140,33 @@ def _fused_hooks(rt, b: Binding):
         if b.logits is not None and ctx.work(b.logits) is not None:
             rt.logits_site(ctx, normed)
     return pre, post
+
+
+class Passable:
+    """Decoder layer i of a model whose forward may stop early: past the last
+    layer a forward has to run (``ForwardCtx.stop_after``), a layer hands on what
+    that one returned, the very same objects, and does nothing. Every decoder's
+    loop feeds a layer's result to the next, so to the final norm it is a model
+    with fewer layers. A handle, as a hook's: ``remove`` restores the layer."""
+
+    def __init__(self, rt, i: int, layer: torch.nn.Module):
+        self.layer, body = layer, layer.forward
+
+        @functools.wraps(body)
+        def forward(*args, **kwargs):
+            ctx = rt.ctx
+            if ctx is None or ctx.stop_after is None:
+                return body(*args, **kwargs)
+            if i > ctx.stop_after:
+                return ctx.passed
+            out = body(*args, **kwargs)
+            if i == ctx.stop_after:
+                ctx.passed = out
+            return out
+        layer.forward = forward
+
+    def remove(self) -> None:
+        del self.layer.forward                 # back to the class's
 
 
 def install(rt, bindings):

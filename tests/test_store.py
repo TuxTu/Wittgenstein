@@ -44,10 +44,11 @@ def watching(fm):
 
 
 def fresh(fm, ref) -> torch.Tensor:
-    """A reference's value from a run of its own: nothing kept is used, and
-    every token is run."""
+    """A reference's value from a run of its own: nothing kept is used, every
+    token is run, and every edit is applied."""
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(State, "tokens_needed", lambda self, n, spec: n)
+        mp.setattr(State, "deepest_layer", lambda self, ops: fm.n_layers)
         return Executor(fm.spec, fm.engine, fm.engine).evaluate(fm._prompts, [ref._node]).values[0]
 
 
@@ -61,14 +62,14 @@ def same(fm, got, want) -> bool:
 
 
 @contextlib.contextmanager
-def lengths(fm):
-    """How many tokens each run of the model computes."""
+def requests(fm):
+    """What each run of the model is sent: the backend requests, in order."""
     log, real = [], fm.executor._request
 
     def spy(*args):
         req = real(*args)
         if req is not None:
-            log.append(len(req.input_ids))
+            log.append(req)
         return req
 
     fm.executor._request = spy
@@ -76,6 +77,10 @@ def lengths(fm):
         yield log
     finally:
         fm.executor._request = real
+
+
+def lengths(sent) -> list:
+    return [len(req.input_ids) for req in sent]
 
 
 def own(fm, tag: str):
@@ -186,13 +191,13 @@ def test_a_run_ends_at_the_last_token_it_is_read_at(fm):
     n = len(p)
     p[1][0].resid_post += torch.ones(d)
     p[n - 2][0].resid_post *= 3.0                            # after what is read first: it changes nothing there
-    with lengths(fm) as ran:
+    with requests(fm) as sent:
         a = p[:3][L].resid_post.cpu()
         b = p[[4, 2]][L].mlp_out.cpu()
         c = p[-1][L].resid_post.cpu()
-        assert ran == [3, 5, n]
+        assert lengths(sent) == [3, 5, n]
         witt.compute(p[0][L].attn_out, p[3][0].attn_out)     # one run: the last token of both
-        assert ran[3:] == [4]
+        assert lengths(sent[3:]) == [4]
     for got, ref in ((a, p[:3][L].resid_post), (b, p[[4, 2]][L].mlp_out), (c, p[-1][L].resid_post)):
         assert same(fm, got, fresh(fm, ref))
 
@@ -200,15 +205,15 @@ def test_a_run_ends_at_the_last_token_it_is_read_at(fm):
 def test_a_run_computes_what_else_its_reads_depend_on(fm):
     p, L = own(fm, "a run ends later"), at(fm.spec, 0.5)
     n = len(p)
-    with lengths(fm) as ran:
+    with requests(fm) as sent:
         score = p[1:3].logits.next_logprob()                 # each scored by the token after it
-        assert same(fm, score.cpu(), fresh(fm, score)) and ran == [4]
+        assert same(fm, score.cpu(), fresh(fm, score)) and lengths(sent) == [4]
         pattern = p[2][L].attn_pattern                       # as wide as the run: all of it
-        assert pattern.cpu().shape == (fm.spec.n_heads, n) and ran[1:] == [n]
+        assert pattern.cpu().shape == (fm.spec.n_heads, n) and lengths(sent[1:]) == [n]
         g = p.generate(4)
         g.token_ids
         first = g[0][L].resid_post.cpu()                     # a kept sample, replayed up to there
-        assert ran[2:] == [n, n + 1]
+        assert lengths(sent[2:]) == [n, n + 1]
     twin = fm.prompt(p.token_ids + g.token_ids)              # its tokens, as a prompt of their own
     assert same(fm, first, twin[:][L].resid_post.cpu()[n])
 
@@ -216,19 +221,61 @@ def test_a_run_computes_what_else_its_reads_depend_on(fm):
 def test_a_run_is_whole_where_its_length_matters(fm):
     p, L = own(fm, "whole runs"), at(fm.spec, 0.5)
     n = len(p)
-    with lengths(fm) as ran:
+    with requests(fm) as sent:
         v = torch.zeros(fm.d_model, requires_grad=True)      # an edit after what is read: gradient 0, not None
         q = p.clone()
         q[-1][0].resid_post += v
         q[0][L].resid_post.sum().backward()
-        assert ran == [n] and torch.equal(v.grad, torch.zeros(fm.d_model))
+        assert lengths(sent) == [n] and torch.equal(v.grad, torch.zeros(fm.d_model))
         spec = fm.executor.spec
         try:                                                 # rotary frequencies that depend on the length
             fm.executor.spec = dataclasses.replace(spec, rope_by_length=True)
             p[0][L].resid_post.cpu()
         finally:
             fm.executor.spec = spec
-        assert ran[1:] == [n]
+        assert lengths(sent[1:]) == [n]
+
+
+def test_edits_deeper_than_what_is_read_are_not_sent(fm):
+    """The same rule along the layers: they change nothing that is returned, so
+    the run may end before them."""
+    p, d = own(fm, "deeper edits"), fm.d_model
+    last = fm.n_layers - 1
+    for l in (0, 1, last):
+        p[2][l].resid_post += torch.ones(d)
+    with requests(fm) as sent:
+        ref = p[:][1].attn_out
+        assert same(fm, ref.cpu(), fresh(fm, ref))
+        assert [[(o.layer, o.module) for o in r.program.ops] for r in sent] == [[(0, "resid_post"), (1, "resid_post")]]
+        end = p[-1][last].resid_post
+        assert same(fm, end.cpu(), fresh(fm, end)) and len(sent[1].program.ops) == 3
+
+
+# -- what an edit's value reads ------------------------------------------------------------------
+
+def test_an_edits_sources_are_asked_for_only_when_the_edited_prompt_runs(fm):
+    p, q, r = (own(fm, f"sources {i}") for i in range(3))
+    L, last = at(fm.spec, 0.5), fm.n_layers - 1
+    q[1][0].resid_post = 2 * p[0][0].resid_post              # r's edit reads q, whose edit reads p
+    r[2][L].resid_post = 3 * q[1][1].resid_post
+    kept = r[:][L].resid_post.cpu()
+    store, forget = fm.executor.store, lambda x: fm.executor.store.drop(x._ir_prompt.sheet.number)
+    forget(p)
+    forget(q)                                                # as if they had gone over the size limit
+    with watching(fm) as runs:
+        assert torch.equal(r[:][L].resid_post.cpu(), kept) and runs == []       # nothing of r is blank
+        end = r[-1][last].resid_post
+        got = end.cpu()                                      # r runs: q is needed, and for q, p
+        assert [list(x) for x in runs] == [["resid_post.0"], ["resid_post.1"], [f"resid_post.{last}"]]
+        assert same(fm, got, fresh(fm, end))
+        forget(p)
+        r[-1][last].mlp_out.cpu()                            # q's vector is kept: p is not asked for
+        assert [list(x) for x in runs[3:]] == [[f"mlp_out.{last}"]]
+        forget(q)
+        both = witt.compute(r[-1][last].resid_post, q[3][0].resid_post)       # q for itself, not for r
+        assert runs[4:] == [{"resid_post.0": "pos[0:1]"}, {"resid_post.0": "pos[3:4]"}]     # p for q's edit, q
+        assert torch.equal(both[0], got)
+    assert store.nbytes > 0
 
 
 # -- the same tokens and the same edits: the same entries -------------------------------------
@@ -594,7 +641,7 @@ def test_a_copied_index_shares_its_vectors_until_it_is_added_to(fm):
     store.fill((1, 1), ck, torch.arange(3, 5), rows[3:5])
     store.fill((1, 2), ck, torch.arange(5, 6), rows[5:6])
     size = store.nbytes
-    store.copy(1, 2, lambda ck, time: time <= 1)             # the index of times 0 and 1: no vector
+    store.copy(1, 2, lambda ck, time: (time, None) if time <= 1 else None)             # the index of times 0 and 1: no vector
     assert store.nbytes == size and len(store) == 5
     assert store.blank((2, 2), ck, Positions.range(5, 6)) == Positions.range(5, 6)     # time 2 was not taken over
     mine, theirs = store._blocks[(2, ck)].versions[0], store._blocks[(1, ck)].versions[0]
@@ -608,6 +655,28 @@ def test_a_copied_index_shares_its_vectors_until_it_is_added_to(fm):
     assert store.read((2, 1), ck, Positions.range(3, 5), "x")[:, 0].tolist() == [3.0, 4.0]
     store.drop(2)
     assert store.nbytes == 0 and not store._held
+
+
+def test_the_first_tokens_of_an_index_are_taken_over(fm):
+    """For a prompt that only begins as another does, and counts its edits
+    differently: whole versions are shared, a part of one is a vector of its own."""
+    store, d = Store(fm.spec), 4
+    ck = CaptureKey(2, "resid_post", None, None, False)
+    rows = torch.arange(8.0)[:, None] * torch.ones(1, d)
+    store.fill((1, 0), ck, torch.arange(0, 3), rows[:3].clone())
+    store.fill((1, 2), ck, torch.arange(3, 6), rows[3:6].clone())
+    store.copy(1, 2, lambda ck, time: ({0: 0, 2: 1}[time], 4))            # up to token 4; time 2 is its time 1
+    mine = store._blocks[(2, ck)].versions
+    assert sorted(mine) == [0, 1] and mine[0].rows is store._blocks[(1, ck)].versions[0].rows
+    assert mine[1].positions.tolist() == [3] and mine[1].rows.untyped_storage().nbytes() == 4 * d
+    store.copy(1, 2, lambda ck, time: (1, 6) if time == 2 else None)       # more of one it has: added to it
+    assert store.read((2, 1), ck, Positions.range(3, 6), "x")[:, 0].tolist() == [3.0, 4.0, 5.0]
+    store.copy(1, 3, lambda ck, time: (time, 0))                           # no token in common
+    assert store.blank((3, 0), ck, Positions.range(0, 3)) == Positions.range(0, 3)
+    store.drop(1)
+    assert store.read((2, 0), ck, Positions.range(0, 3), "x")[:, 0].tolist() == [0.0, 1.0, 2.0]
+    store.drop(2)
+    assert len(store) == 0 and store.nbytes == 0 and not store._held
 
 
 def test_a_table_is_sorted_by_token_then_by_time_newest_first(fm):

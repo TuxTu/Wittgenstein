@@ -132,7 +132,9 @@ Semantics every backend implements identically:
 3. Across sites, execution order: an upstream edit is visible downstream.
 4. A `set` on a residual-stream site (`embed`, `resid_mid`, `resid_post`)
    replaces the whole stream.
-5. Exactly `max_new_tokens` tokens are generated; no early stop at EOS.
+5. Exactly `max_new_tokens` tokens are generated, or fewer when one of the
+   request's `stop` ids is: that token is then the last. Without `stop` there is
+   no early end, at EOS neither.
 6. Captures cover the requested positions within the computed range, ascending.
 7. `cols` then `transform` apply to a capture on the device; `logits` is
    read-only; a `next_logprob` read at position *p* scores the token at *p+1*
@@ -187,8 +189,9 @@ each. The executor also reads results back into the frontend's shapes
   filed by the rectangular rule (`witt/sheet.py`), so an edit blanks only the
   tokens at and after its first token, at its layer and above, and a clone
   finds what its prompt kept;
-* a state that runs for blank entries is sent only the input tokens they depend
-  on, up to the last one read (`State.tokens_needed`); all of them for an
+* a state that runs for blank entries is sent only what they depend on: the edits
+  up to the deepest layer read (`State.deepest_layer`), and the input tokens
+  up to the last one read (`State.tokens_needed`); all of them for an
   attention pattern (as wide as the run) and on a model whose rotary
   frequencies depend on the input's length (`ModelSpec.rope_by_length`);
 * an entry a `set` decides is filed without a run (`resolve.decided`);

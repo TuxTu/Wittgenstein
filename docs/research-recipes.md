@@ -80,5 +80,6 @@ pretraining data; both are worth trying before reading more into this.
 * `ablate_direction` removes a direction from the embedding and from `resid_mid` and
   `resid_post` of every layer, at every position (generated ones included),
   which is equivalent to orthogonalizing every weight that writes to the stream.
-* Generations are fixed-length (`max_new_tokens`); recipes that need text cut
-  it at the end-of-sequence token themselves (`reasoning.resample`).
+* Generations are fixed-length (`max_new_tokens`) unless given `stop`, and `.text`
+  ends at the end-of-sequence token either way. Recipes that need only the text
+  stop there (`reasoning.resample`).

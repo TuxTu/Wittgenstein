@@ -110,6 +110,8 @@ def test_tui_session(tui, tmp_path):
     assert lines[top + 1].startswith("│ ◆ witt") and "layers · d=" in lines[top + 2]
     assert all(len(l) < 64 for l in lines)                          # the last column stays free
 
+    s.send("env.answer_tokens = 8\r")                               # (this model never ends an answer)
+    s.wait_for(lambda sc: ">>> env.answer_tokens = 8" in sc.lines and boxed(">>> ")(sc))
     s.send("\x1b")                                                  # INSTRUCT: a prompt, by tokens
     s.wait_for("INSTRUCT ·")
     s.send("The capital of France is\r")
@@ -120,6 +122,11 @@ def test_tui_session(tui, tmp_path):
     assert set(lines[at + 2]) == {" ", "·"} and lines[at + 2].index("·") == 4
     assert lines[at + 4] == ""
 
+    s.send("\x1b")                                                  # CHAT: a conversation, one more prompt
+    s.wait_for("CHAT ·")
+    s.send("Hi\r")
+    s.wait_for(lambda sc: "2 prompts" in sc.text and boxed("chat> ")(sc))
+    assert "chat> Hi" in s.raw                                      # (a library's warnings may push it off the screen)
     s.send("\x1b")                                                  # COMMAND: Python
     s.wait_for("COMMAND ·")
     s.send("p = prompts[0]\r")
@@ -173,7 +180,7 @@ def test_tui_session(tui, tmp_path):
     assert s.close() == 0
     assert s.screen.cursor_visible and "╭" not in s.screen.lines[s.screen.r]
     saved = json.loads((tmp_path / "history").read_text())
-    assert saved["INSTRUCT"] == ["The capital of France is"]
+    assert saved["INSTRUCT"] == ["The capital of France is"] and saved["CHAT"] == ["Hi"]
     assert saved["COMMAND"][-3:] == ["/prompts", "def f(x):\n    return x * 2", "f(21)"]
 
 

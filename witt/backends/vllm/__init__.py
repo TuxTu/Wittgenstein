@@ -102,6 +102,7 @@ class VLLMBackend:
             params.append(SamplingParams(
                 max_tokens=max(r.max_new_tokens, 1),       # vLLM samples at least one token
                 **_sampling(r.sampling), ignore_eos=True, detokenize=False,
+                stop_token_ids=list(r.stop) or None,
                 logprobs=0 if native else None, prompt_logprobs=0 if native else None,
                 extra_args=None if wid is None else {plugin.KEY: wid}))
         if calls.programs:
@@ -109,7 +110,7 @@ class VLLMBackend:
         try:
             with client.live_reader(self.store, calls, on_rows):
                 outs = self.llm.generate(prompts, params, use_tqdm=False)
-                manifests = self._take(requests, calls.ids) if calls.programs else {}
+                manifests = self._take(requests, calls.ids, outs) if calls.programs else {}
         finally:
             if calls.programs:
                 self.store.discard_bundle(calls.bundle)
@@ -124,11 +125,12 @@ class VLLMBackend:
             results.append(res)
         return results
 
-    def _take(self, requests, ids) -> Dict[str, Dict]:
+    def _take(self, requests, ids, outs) -> Dict[str, Dict]:
         """Every worker's manifests for this call's instrumented requests. Rank 0
         returns the captures; another rank's error, if any, wins."""
-        done = [(wid, computed_limit(len(r.input_ids), r.max_new_tokens))
-                for r, wid in zip(requests, ids) if wid is not None]
+        done = [(wid, computed_limit(len(r.input_ids),
+                                     min(r.max_new_tokens, len(out.outputs[0].token_ids))))
+                for r, wid, out in zip(requests, ids, outs) if wid is not None]
         per_rank = self.llm.collective_rpc("witt_take", args=(done,))
         manifests = {m["rid"]: m for m in per_rank[0]}
         for ms in per_rank[1:]:

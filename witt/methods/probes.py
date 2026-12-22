@@ -19,7 +19,9 @@ from typing import Callable, Optional, Sequence, Tuple, Union
 
 import torch
 
-from ..frontend.model import Model, compute
+from ..backends import default_device
+from ..frontend.model import Model
+from .batches import per_batch
 
 
 def token_rows(m: Model, items: Sequence, labels: Sequence, *, layer: int,
@@ -27,13 +29,11 @@ def token_rows(m: Model, items: Sequence, labels: Sequence, *, layer: int,
                batch: int = 32) -> Tuple[torch.Tensor, torch.Tensor]:
     """Every selected token's activation as one row, labelled by its item:
     (rows, d) fp32 and (rows,) on the CPU."""
-    items = [m.prompt(x) if isinstance(x, (str, list, tuple)) else x for x in items]
-    X, y = [], []
-    for i in range(0, len(items), batch):
-        chunk = items[i:i + batch]
-        vals = compute(*[x[where(x) if callable(where) else where][layer][module] for x in chunk])
-        for v, lab in zip(vals if isinstance(vals, list) else [vals], labels[i:i + batch]):
-            v = v.float().cpu().reshape(-1, v.shape[-1])
+    X, y, labels = [], [], iter(labels)
+    for values in per_batch(m, items, batch,
+                            lambda x: x[where(x) if callable(where) else where][layer][module]):
+        for v, lab in zip(values, labels):
+            v = v.float().reshape(-1, v.shape[-1])
             X.append(v)
             y.append(torch.full((v.shape[0],), float(lab)))
     return torch.cat(X), torch.cat(y)
@@ -52,14 +52,10 @@ class Probe:
     def score_texts(self, m: Model, items: Sequence, *, layer: int, module: str = "resid_post",
                     where: Union[object, Callable] = slice(None), batch: int = 64) -> torch.Tensor:
         """Mean per-token score of each item, projected on the device."""
-        items = [m.prompt(x) if isinstance(x, (str, list, tuple)) else x for x in items]
-        out = []
-        for i in range(0, len(items), batch):
-            chunk = items[i:i + batch]
-            vals = compute(*[x[where(x) if callable(where) else where][layer][module] @ self.direction
-                             for x in chunk])
-            out += [float(v.float().mean()) + self.bias for v in (vals if isinstance(vals, list) else [vals])]
-        return torch.tensor(out)
+        def score(x):
+            return x[where(x) if callable(where) else where][layer][module] @ self.direction
+        return torch.tensor([float(v.float().mean()) + self.bias
+                             for values in per_batch(m, items, batch, score) for v in values])
 
     @staticmethod
     def threshold(control_scores: torch.Tensor, fpr: float = 0.01) -> float:
@@ -72,7 +68,7 @@ def fit_probe(X: torch.Tensor, y: torch.Tensor, *, l2: float = 10.0, steps: int 
     """L2-regularized logistic regression on standardized features (L-BFGS):
     minimizes mean BCE + l2/(2n)·‖w‖², as sklearn's LogisticRegression(C=1/l2)
     does up to its 1/n scaling of the data term."""
-    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    device = device or default_device()
     X, y = X.float().to(device), y.float().to(device)
     mu, sd = X.mean(0), X.std(0).clamp_min(1e-6)
     Z = (X - mu) / sd

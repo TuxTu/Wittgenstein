@@ -10,6 +10,7 @@ selections only a root can resolve: ``witt.GEN``, ``witt.ALL``, and spans.
     print(g.text)                        # looking at it runs it
     g[:][20].resid_post                  # activations at the generated positions
     q = p.clone()                        # a branch: p's tokens and edits so far
+    q = p.step()                         # p and its next token, with p's edits
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ from .. import edits, ir
 from ..core.sites import check_site
 from ..errors import SiteError
 from .address import Location, address_at, value_for
+from .carry import Moved, hand_on
 from .ref import ActivationRef
 
 _ids = itertools.count()          # prompts: p0, p1, ...
@@ -44,12 +46,14 @@ ALL = _Marker("ALL")      # prompt and generated positions
 
 class Span:
     """A run of tokens of a prompt (e.g. a chat message). As a token selector it
-    binds the token axis; ``span[i]`` / ``span[a:b]`` select within it."""
+    binds the token axis; ``span[i]`` / ``span[a:b]`` select within it.
+    ``reasoning``: of an answer in a chat, the span of the reasoning before it."""
 
-    __slots__ = ("start", "stop", "scalar", "label")
+    __slots__ = ("start", "stop", "scalar", "label", "reasoning")
 
     def __init__(self, start: int, stop: int, scalar: bool = False, label: str = ""):
         self.start, self.stop, self.scalar, self.label = start, stop, scalar, label
+        self.reasoning: Optional[Span] = None
 
     def __len__(self) -> int:
         return self.stop - self.start
@@ -183,14 +187,13 @@ class Prompt(Root):
         corrupted run to patch into). Edit values keep reading what they read.
         The clone does not hold this prompt: a search that goes on from the
         newest clone keeps that one alone."""
-        q = Prompt(self._model, self.token_ids, self._text)
-        for patch in self._ir_prompt.patches:
-            q._ir_prompt.patches.append(
-                dataclasses.replace(patch, region=dataclasses.replace(patch.region, prompt=q.id)))
-        q._keep = list(self._keep)                # what its edits' values read, this prompt too if they do
-        q._ir_prompt.lowered = self._ir_prompt.lowered           # the same edits, translated once
-        self._model.executor.copy(self._ir_prompt, q._ir_prompt)   # what is kept: the same vectors
+        q = self._twin()
+        hand_on(self, q)                          # its edits, and what is kept: the same vectors
         return q
+
+    def _twin(self) -> "Prompt":
+        """A prompt of the same tokens, without the edits."""
+        return Prompt(self._model, self.token_ids, self._text)
 
     def _snapshot(self) -> int:
         return self.version
@@ -261,17 +264,36 @@ class Prompt(Root):
 
     # -- inference -------------------------------------------------------------------
     def generate(self, max_new_tokens: int = 32, *, temperature: float = 0.0, top_p: float = 1.0,
-                 top_k: int = 0, seed: Optional[int] = None, latent: int = 0,
+                 top_k: int = 0, seed: Optional[int] = None, stop=None, latent: int = 0,
                  latent_from=None) -> "Generation":
         """A generation from the prompt as it is now, edits included: exactly
         ``max_new_tokens`` tokens (it does not stop at an end-of-sequence token;
-        ``.text`` does). Greedy at temperature 0. ``seed``: sample with a
-        generator of this seed, so the same seed gives the same sample from the
-        same distribution (compare a steered and an unsteered run under the
-        same noise). It runs when it is looked at (``.text``, ``.token_ids``)
-        or computed with other values (``witt.compute``)."""
+        ``.text`` does), or with ``stop`` at most that many. ``stop=True``: it
+        ends at the model's end-of-sequence tokens (``m.eos_ids``);
+        ``stop="</think>"``, a token id or a list of them: at these too. The
+        token it ends at is its last. Greedy at temperature 0. ``seed``: sample
+        with a generator of this seed, so the same seed gives the same sample
+        from the same distribution (compare a steered and an unsteered run
+        under the same noise). It runs when it is looked at (``.text``,
+        ``.token_ids``) or computed with other values (``witt.compute``); one
+        that may stop early, also when its length is asked for or one of its
+        positions is named, since how many there are is known only then."""
         return Generation(self, max_new_tokens, temperature, top_p, top_k, latent, latent_from,
-                          seed=seed)
+                          seed=seed, stop=stop)
+
+    def step(self, n: int = 1, *, temperature: float = 0.0, top_p: float = 1.0, top_k: int = 0,
+             seed: Optional[int] = None) -> "Prompt":
+        """This prompt and its next token (or the next ``n``), generated under
+        its edits: a new prompt, this one stays as it is. It has the edits of
+        this one, and what is kept of its tokens. So ``p.step().step()`` ends in
+        the two tokens of ``p.generate(2)``, and each token can be looked at,
+        and edits added, before the next. (Each step is a run over the prompt:
+        for many tokens at once, ``generate``.)"""
+        ids = self.generate(n, temperature=temperature, top_p=top_p, top_k=top_k, seed=seed).token_ids
+        old, end = len(self), len(self) + len(ids)
+        q = Prompt(self._model, self.token_ids + ids)
+        hand_on(self, q, Moved(old, range(end), reply=(old, end), run=(self.version, "")))
+        return q
 
     def logprob(self) -> ActivationRef:
         """The log-probability of each token after the first, given the tokens
@@ -287,11 +309,13 @@ class Prompt(Root):
 class Generation(Root):
     """A sample from a prompt version: tokens, and the activations that
     produced them. Its token axis is the generated positions whose activations
-    are computed (all but the last token, which is never fed back)."""
+    are computed (all but the last token, which is never fed back). How many
+    tokens it has is known from the start, unless it may ``stop`` before
+    ``max_new_tokens``: then it is run to know."""
 
     def __init__(self, prompt: Prompt, max_new_tokens: int, temperature: float,
                  top_p: float = 1.0, top_k: int = 0, latent: int = 0, latent_from=None,
-                 seed: Optional[int] = None):
+                 seed: Optional[int] = None, stop=None):
         """``latent=k``: the first k generated inputs are not the sampled tokens'
         embeddings but the model's own state one position back (continuous
         thoughts), from ``latent_from`` = (layer, module), by default the final
@@ -313,12 +337,22 @@ class Generation(Root):
         source = (spec.n_layers - 1, "final_norm") if latent_from is None else tuple(latent_from)
         if latent and spec.feature_dim(source[1]) != spec.hidden_size:
             raise ValueError(f"latent states come from a hidden-size site, not {source[1]}")
+        ends = _stop_ids(self._model, stop)
+        if latent and ends:
+            raise ValueError("latent steps feed states, not tokens: such a generation has a fixed "
+                             "number of tokens (no stop)")
         self.latent = latent
         self.run = ir.Run(prompt.id, self.version, max_new_tokens, id=self._run_id,
-                          sampling=self.sampling, latent=latent,
+                          sampling=self.sampling, stop=ends, latent=latent,
                           latent_from=source if latent else None)
+        self._count: Optional[int] = None if ends else max_new_tokens      # tokens (None: not known yet)
         self._model._register_run(self)
         self._replay: Dict[bool, Any] = {}
+
+    @property
+    def _tokens(self) -> int:
+        """How many tokens it has."""
+        return len(self.token_ids) if self._count is None else self._count
 
     def _snapshot(self) -> int:
         return self.version
@@ -335,8 +369,11 @@ class Generation(Root):
     # -- the sample ------------------------------------------------------------------
     @property
     def token_ids(self) -> List[int]:
-        """The sampled tokens: all ``max_new_tokens`` of them. Sampled once, then fixed."""
-        return self._model._outputs(self)
+        """The sampled tokens: all ``max_new_tokens`` of them, or up to the one
+        it stopped at. Sampled once, then fixed."""
+        ids = self._model._outputs(self)
+        self._count = len(ids)
+        return ids
 
     @property
     def tokens(self) -> List[str]:
@@ -355,10 +392,10 @@ class Generation(Root):
 
     # -- addressing hooks ----------------------------------------------------------
     def __len__(self) -> int:
-        return self.max_new_tokens - 1                 # computed generated positions
+        return self._tokens - 1                        # computed generated positions
 
     def _key_count(self) -> int:
-        return len(self.prompt) + self.max_new_tokens - 1
+        return len(self.prompt) + self._tokens - 1
 
     def _token_selector(self, key) -> ir.Sel:
         """The same selectors as a prompt's (``ir.sel``), over the generated
@@ -393,24 +430,40 @@ class Generation(Root):
     # -- replay ------------------------------------------------------------------------
     def logprob(self, through_thoughts: bool = False) -> ActivationRef:
         """Teacher-forced log-probability of each generated token under the
-        prompt's edits as of this generation: (max_new_tokens,). Differentiable
-        in any edit value that requires grad.
+        prompt's edits as of this generation: (tokens,). Differentiable in any
+        edit value that requires grad.
 
         A latent generation's fed states are replayed as recorded constants, so
         gradients stop at each feedback edge; ``through_thoughts=True``
         recomputes them in sequence on the torch backend and backpropagates
         along the chain of thoughts too (one forward per thought)."""
         chained = bool(through_thoughts and self.latent)
+        P, n = len(self.prompt), self._tokens
         if self._replay.get(chained) is None:
             p = ir.Prompt(f"{self.prompt.id}~{self._run_id}{'~chain' if chained else ''}",
                           self.prompt._ir_prompt.input_ids, list(self._ir_prompt.patches[:self.version]),
-                          extends=self.run, through_latent=chained)
+                          extends=dataclasses.replace(self.run, max_new_tokens=n), through_latent=chained)
             self._replay[chained] = _Replay(self._model, p, keep=[self, *self.prompt._keep])
-        P, n = len(self.prompt), self.max_new_tokens
         return self._replay[chained][P - 1:P - 1 + n][-1].logits.next_logprob()
 
     def __repr__(self) -> str:
-        return f"Generation({self._label()}, {self.max_new_tokens} tokens @v{self.version})"
+        n = f"up to {self.max_new_tokens}" if self._count is None else self._count
+        return f"Generation({self._label()}, {n} tokens @v{self.version})"
+
+
+def _stop_ids(model, stop) -> Tuple[int, ...]:
+    """The tokens a generation ends at: none, or the model's end-of-sequence
+    tokens (``stop=True``) and those named (ids, or texts of one token each)."""
+    if stop is None or stop is False:
+        return ()
+    named = [] if stop is True else [stop] if isinstance(stop, (int, str)) else list(stop)
+    ids = set(model.eos_ids)
+    for t in named:
+        ids.add(model.token(t) if isinstance(t, str) else operator.index(t))
+    if not ids:
+        raise ValueError("the model names no end-of-sequence token: say which tokens end the "
+                         "generation, stop=[...]")
+    return tuple(sorted(ids))
 
 
 class _Replay(Prompt):

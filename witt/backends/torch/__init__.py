@@ -72,7 +72,8 @@ class TorchBackend:
     def __init__(self, model_path: Optional[str] = None, *, model=None,
                  dtype: torch.dtype = torch.bfloat16, device: str = "cuda",
                  attn_implementation: Optional[str] = None, max_batch_tokens: int = 1 << 15,
-                 seed: int = 0, device_map=None, checkpoint: Union[bool, str] = "auto"):
+                 seed: int = 0, device_map=None, checkpoint: Union[bool, str] = "auto",
+                 trust_remote_code: bool = False):
         """``device_map="auto"`` spreads a model too large for one GPU over all
         of them (layer by layer); edits and reads follow each layer's device.
         ``checkpoint``: recompute decoder layers during backward (True, False, or
@@ -83,7 +84,7 @@ class TorchBackend:
             from transformers import AutoModelForCausalLM
             model = AutoModelForCausalLM.from_pretrained(
                 model_path, dtype=dtype, attn_implementation=attn_implementation,
-                device_map=device_map)
+                device_map=device_map, trust_remote_code=trust_remote_code)
             if device_map is None:
                 model = model.to(device)
         self.model = model.eval()
@@ -210,7 +211,7 @@ class TorchBackend:
                 blocked = torch.zeros(H, e.keys, dtype=torch.bool, device=m.device)
                 k = min(e.keys, e.value.shape[1])        # keys past the mask stay open
                 blocked[:, :k] = e.value[:, :k].to(m.device) > 0
-                free = torch.cummax((~blocked).int(), dim=1).values.bool()   # a free key at or before
+                free = (~blocked).int().cumsum(dim=1) > 0        # a free key at or before
                 pos = e.positions.to(m.device)
                 if not bool(free[:, pos].all()):
                     raise BackendError(f"attn_pattern[{i}]: a block leaves some query no key to "
@@ -428,6 +429,7 @@ class TorchBackend:
         chunks: List[Dict[str, list]] = [dict() for _ in reqs]
         probes: List[Dict[str, torch.Tensor]] = [dict() for _ in reqs]
         generated: List[List[int]] = [[] for _ in reqs]
+        left = [r.max_new_tokens for r in reqs]            # tokens each may still get (0: it is done)
 
         # prefill: every prompt position, in one forward unless fed-back positions
         # inside the input cut it into segments
@@ -465,14 +467,14 @@ class TorchBackend:
             past = out.past_key_values if out is not None else None
         for k in range(1, steps + 1):
             for b in range(B):
-                if k <= reqs[b].max_new_tokens:
+                if left[b]:
                     generated[b].append(int(tokens[b]))
-            if k == steps:
+                    left[b] = 0 if generated[b][-1] in reqs[b].stop else left[b] - 1
+            if not any(left):
                 break
             mask = torch.cat([mask, torch.ones((B, 1), dtype=mask.dtype, device=dev)], dim=1)
             step_pos = torch.tensor([[lens[b] + k - 1] for b in range(B)], device=dev)
-            steps_at = [(b, lens[b] + k - 1, 1) if k < reqs[b].max_new_tokens else (b, 0, 0)
-                        for b in range(B)]
+            steps_at = [(b, lens[b] + k - 1, 1) if left[b] else (b, 0, 0) for b in range(B)]
             fwd = self._plan(steps_at, reqs, pads, prefill=False, feedback=feedback)
             out = self._forward(fwd, input_ids=tokens[:, None], attention_mask=mask,
                                 position_ids=step_pos, past_key_values=past, use_cache=True)

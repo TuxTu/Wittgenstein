@@ -163,6 +163,16 @@ def fp32_close(a: torch.Tensor, b: torch.Tensor, tol: float = 1e-4) -> bool:
     return a.shape == b.shape and float((a - b).abs().max()) <= tol * (1 + float(b.abs().max()))
 
 
+def made_to_say(m, p, text: str) -> list:
+    """Edits under which prompt ``p`` generates ``text`` and then ends (the tiny
+    models are random: they say nothing of their own accord). Returns the tokens."""
+    ids = m.tokenizer(text, add_special_tokens=False)["input_ids"] + [m.tokenizer.eos_token_id]
+    rows = m.engine.model.get_output_embeddings().weight.detach().float()
+    for i, t in enumerate(ids):
+        p[len(p) - 1 + i][-1].final_norm = 100 * rows[t].cpu()
+    return ids
+
+
 def strictly_ordered_bf16(x: torch.Tensor) -> torch.Tensor:
     """Rows of x rounded to bf16 with no two values equal, in x's own order."""
     s, order = torch.sort(x.float(), dim=-1, descending=True)

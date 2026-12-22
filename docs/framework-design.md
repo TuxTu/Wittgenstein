@@ -173,13 +173,20 @@ Where hidden states are kept, and how an edit affects what is kept
   asks; an edit blanks only its rectangle, and a reference made before it
   still finds what it showed. A clone starts with a copy of its parent's
   index, the versions its state can read, pointing at the same vectors
-  (`Filing.copy`).
+  (`Filing.copy`). So does a prompt that only begins as its parent does (a
+  step, a longer chat: `frontend/carry.py`), as far as their tokens agree.
 * **A read fills only what it refers to**, and of that only what is blank
   (`Filing.blank` → `State.fetch` → the wire reads). There is no read-ahead.
-* **A run for blank entries ends at the last token they depend on**
-  (`State.tokens_needed`): the rectangular rule read backwards, since a unit at
-  token T depends on the tokens ≤ T alone. Runs whose results are not filed (on
-  an autograd graph, with a trained edit value, monitored) stay whole.
+* **A run for blank entries ends at the last token and the deepest layer they
+  depend on** (`State.tokens_needed`, `deepest_layer`): the rectangular rule
+  read backwards, since a unit at token T, layer L depends on tokens ≤ T and
+  layers ≤ L alone. Edits deeper than that are not sent. Runs whose results are
+  not filed (on an autograd graph, with a trained edit value, monitored) keep
+  every token. Each backend ends its forward itself: the torch backend leaves
+  it (`Forward.stop_after`), a serving engine's later layers hand on what the
+  last one needed returned (`serving/hooks.Passable`).
+* **What an edit's value reads is asked for only when the edited state runs**
+  (`Executor._settle`, backwards through the plan's stages).
 * **A call costs nothing for the prompts it does not involve**: the compiler
   looks prompts up by id (`Model._prompts` is a view of the live ones).
 * **Lifetime and size.** Entries go with their prompt (`Filing.forget` →
@@ -355,7 +362,8 @@ differently, `ModelSpec.from_hf_config`; then a tiny checkpoint in
 1. the client: a backend class whose `execute` calls `serving.client.prepare`,
    writes the bundle to the store, submits each request carrying its witt id
    and a unique prefix-cache salt, with exactly `max_new_tokens` generated
-   (no early stop), then turns each runtime manifest into a result with
+   (up to one of the request's `stop` ids, which is returned too; no other
+   early end), then turns each runtime manifest into a result with
    `serving.client.result`, and answers next-token logprob reads from the
    engine's own logprobs (`serving.client.answer_logprobs`);
 2. in the engine's worker processes: a `serving.runtime.Runtime` subclass

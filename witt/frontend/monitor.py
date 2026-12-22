@@ -14,7 +14,21 @@ Values are reads of the monitored generation (``g[...]``, a group's
 as each forward computes them (live reads, ``witt.wire``). An event is one
 generated position: the token fed in there (the one generated at the step
 before) and every value at that position, evaluated as if the token axis held
-that one position (so ``ev["score"]`` is ``score[i]``).
+that one position (so ``ev["score"]`` is ``score[i]``). With no value, the
+events are the tokens alone: ``witt.monitor(g).run(lambda ev: print(ev.piece))``.
+
+A value may also be a function of the generation. For a group it is called with
+each member's, so it can be any expression, and ``mon.values`` has a list, one
+value per member:
+
+    witt.monitor(gg, size=lambda g: g[:][20].resid_post.norm(dim=-1))
+
+That is how to watch a generation that may stop early (``p.generate(n,
+stop=True)``): it has a length only once it has run, so naming one of its
+positions runs it. The function is called before, with a generation that goes on
+to wherever this one will end: it takes positions to the end (``g[:]``,
+``g[5:]``), of any module but ``attn_pattern``, whose width is the number of
+tokens there will be.
 
 ``when`` picks the events reported:
 
@@ -48,11 +62,42 @@ from .. import ir
 from ..compile import capture_key, capture_name, state_key, token_positions
 from ..execute import LiveReads, evaluate_value
 from ..wire import TOKENS
-from .model import DELIVERING, _delivered
+from .model import DELIVERING, _delivered, _leaves, _rebuild
 from .ref import ActivationRef
 from .roots import Generation
 
 _DONE = object()
+#: The value of a monitor that was given none: something to read at every token.
+_PULSE = ""
+
+
+class _Ahead(Generation):
+    """A generation that may stop early, before it has run, as a monitor's
+    values name it: its positions go on to wherever it will end. The shapes
+    worked out from it are those of its longest; what is computed has the
+    length it came to."""
+
+    def __init__(self, g: Generation):
+        self.__dict__.update(g.__dict__)
+        self._count = g.max_new_tokens
+
+    def _token_selector(self, key) -> ir.Sel:
+        s = ir.sel(key)
+        if not isinstance(s, ir.Slice) or s.stop is not None or s.start < 0:
+            raise ValueError("where this generation ends is not known before it has run: watch it "
+                             "to its end, g[:] or g[5:]")
+        return ir.Slice(len(self.prompt) + min(s.start, len(self)), None)
+
+    def _token_count(self, s: ir.Sel):
+        return len(self.prompt) + len(self) - s.start
+
+    def _check_module(self, module: str, layers: ir.Sel) -> str:
+        module = super()._check_module(module, layers)
+        if module == "attn_pattern":
+            raise ValueError("how many keys an attention pattern has is not known before this "
+                             "generation has run: read it afterwards, g[:][layer].attn_pattern, or "
+                             "watch a generation of a fixed length (without stop)")
+        return module
 
 
 class Event:
@@ -158,16 +203,25 @@ class Monitor:
     """``witt.monitor(generation, when=..., **values)``: see the module docstring."""
 
     def __init__(self, target, *, when=None, **values):
-        if not values:
-            raise ValueError("name at least one value to monitor: witt.monitor(g, score=...)")
         gens = [target] if isinstance(target, Generation) else list(getattr(target, "generations", ()))
         if not gens or not all(isinstance(g, Generation) for g in gens):
             raise TypeError("monitor a generation (p.generate(n)) or a group's (g.generate(n))")
         self._model = gens[0]._model
         self._tokenizer = self._model.tokenizer
-        self._shape = {name: v for name, v in values.items()}
-        self._members = [_Member(i, g, {name: _lower(_part(v, i, len(gens)))
-                                        for name, v in values.items()})
+        self._ahead = any(g._count is None for g in gens)      # some may stop: their length is not known
+        asked = [_Ahead(g) if g._count is None else g for g in gens]
+        values = values or {_PULSE: lambda g: g[:][0].resid_post.norm(dim=-1)}
+        #: every value as it is given back, and (parts) each member's own
+        self._shape: Dict[str, Any] = {}
+        parts: Dict[str, list] = {}
+        for name, v in values.items():
+            if callable(v) and not isinstance(v, ActivationRef):
+                parts[name] = [_part(v(g), 0, 1) for g in asked]
+                self._shape[name] = parts[name][0] if isinstance(target, Generation) else parts[name]
+            else:
+                parts[name] = [_part(v, i, len(gens)) for i in range(len(gens))]
+                self._shape[name] = v
+        self._members = [_Member(i, g, {name: _lower(p[i]) for name, p in parts.items()})
                          for i, g in enumerate(gens)]
         self._by_key = {m.key: m for m in self._members}
         if len(self._by_key) != len(self._members):
@@ -216,20 +270,15 @@ class Monitor:
         return self.events
 
     def _execute(self) -> None:
-        m = self._model
-        flat, slots = [], {}
-        for name, v in self._shape.items():
-            parts = v if isinstance(v, tuple) else (v,)
-            slots[name] = (len(flat), len(parts), isinstance(v, tuple))
-            flat.extend(parts)
+        m, flat = self._model, _leaves(self._shape)
         live = LiveReads({mb.key: mb.captures for mb in self._members}, self._deliver)
         self._t0 = time.perf_counter()
         out = m._evaluate([t._node for t in flat], [mb.gen.run for mb in self._members], live=live)
         self.elapsed = time.perf_counter() - self._t0
-        whole = [t._value if t._value is not None else t._take(_delivered(value, t))
+        whole = [t._value if t._value is not None else
+                 _delivered(value, t, shape=False) if self._ahead else t._take(_delivered(value, t))
                  for t, value in zip(flat, out.values)]  # a computed value keeps it
-        self.values = {name: tuple(whole[i:i + n]) if is_tuple else whole[i]
-                       for name, (i, n, is_tuple) in slots.items()}
+        self.values = {} if _PULSE in self._shape else _rebuild(self._shape, iter(whole))
 
     # -- rows to events ----------------------------------------------------------------
     def _deliver(self, key, rows) -> None:
@@ -250,9 +299,9 @@ class Monitor:
         positions = sorted(set().union(*(d.keys() for d in index.values())))
         for pos in positions:
             step = pos - mb.prompt_len
-            if step < 0:
-                continue                          # a prompt position: not generated
             token = int(tokmap.get(pos, -1))
+            if step < 0 or step >= mb.gen.max_new_tokens - 1 or token in mb.gen.run.stop:
+                continue                          # the prompt's, or fed in after the generation's end
             if step < len(mb.tokens):
                 mb.tokens[step] = token
                 if step in mb.seen:               # computed again (the engine retracted it)
@@ -263,6 +312,8 @@ class Monitor:
             memo: Dict[Any, torch.Tensor] = {}
             values = {}
             for name, v in mb.values.items():
+                if name == _PULSE:
+                    continue
                 try:
                     values[name] = _value(v, lambda rd: mb.reads[rd].row(pos, index), memo)
                 except _Absent:
@@ -279,7 +330,7 @@ class Monitor:
                         DELIVERING.active = False
 
     def __repr__(self) -> str:
-        return (f"Monitor({len(self._members)} generation(s), {sorted(self._shape)}, "
+        return (f"Monitor({len(self._members)} generation(s), {sorted(n for n in self._shape if n)}, "
                 f"{len(self.events)} events)")
 
 
@@ -304,7 +355,8 @@ def _part(v, i: int, n: int):
             raise ValueError(f"a value stacked over {len(v._group)} members, monitoring {n}")
         return v._group[i]
     if n != 1:
-        raise ValueError("a group's monitor values come from the group: gg[:][...]")
+        raise ValueError("a group's monitor values are activations of all its members, gg[:][...], "
+                         "or functions of a member: lambda g: g[:][layer].module.norm(dim=-1)")
     return v
 
 

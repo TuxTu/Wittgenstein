@@ -10,11 +10,13 @@ import builtins
 import itertools
 import keyword
 import linecache
+import re
 import sys
 import traceback
 from typing import Any, Callable, Dict, List, Set
 
 from .tokens import TokenView
+from .width import clean
 
 HELP = """\
 === COMMAND MODE HELP ===
@@ -22,7 +24,7 @@ HELP = """\
 Built-in variables:
   m, model   - the loaded model (witt.Model); witt.prompt(...) uses it too
   tokenizer  - its tokenizer
-  prompts    - all stored INSTRUCT prompts (PromptList)
+  prompts    - all stored prompts, from INSTRUCT and CHAT mode (PromptList)
   witt, torch
 
 Built-in functions:
@@ -36,14 +38,24 @@ Prompts:
   prompts[0], prompts[-1], prompts.last, len(prompts)
   p.text, p.tokens, p.token_ids
 
+Chats (CHAT mode keeps each conversation as one entry of prompts):
+  c = prompts[-1]                  c.user, c.assistant: the messages, oldest first
+  c[c.assistant[-1]][3].resid_post           the last answer's tokens
+  c[c.assistant[-1].reasoning][3].resid_post the reasoning before it
+  c = c.add_user("And then?")      a new chat, with the edits of c
+  generate(c, 200)                 its answer
+  env.answer_tokens = 500          the longest answer in CHAT mode (2048)
+
 Activations: p[token][layer].module, used as a torch tensor
   h = p[-1][3].resid_post          a value: h.shape, h.norm(), torch.topk(h, 5)
   p[-1][3].resid_post += v         an in-place operation edits the prompt
   p[2][3].resid_post = q[2][3].resid_post
+  q = p.step()                     a new prompt: p and the next token, with p's edits
 
 Keys:
-  ESC          switch between COMMAND (>>>) and INSTRUCT (>) mode
-  Enter        run the command / store the prompt (Alt+Enter: a line break)
+  ESC          the next mode: COMMAND (>>>), INSTRUCT (>), CHAT (chat>)
+  Enter        run the command / store the prompt / send the message
+               (Alt+Enter: a line break)
   Tab          complete a name: p[-1][3].res<Tab>; at the start of a line, indent
   Up, Down     history
   Ctrl+C       interrupt a running command; at the prompt, drop the line
@@ -51,12 +63,12 @@ Keys:
 
 With --vim (or WITT_VIM=1) the input has vim keys: ESC for normal mode, then
 h l w b e 0 $ f t, d c y with a move or an object (dw ci" yy), x r p u . and
-i a o to insert again; ESC in normal mode switches COMMAND and INSTRUCT.
+i a o to insert again; ESC in normal mode goes to the next mode.
 """
 
 
 class PromptList(list):
-    """The prompts stored from INSTRUCT mode, oldest first."""
+    """The prompts stored from INSTRUCT and CHAT mode, oldest first."""
 
     @property
     def last(self):
@@ -90,6 +102,23 @@ class InspectResult(TokenView):
 
     def __repr__(self) -> str:
         return f"InspectResult({len(self)} tokens)"
+
+
+class Arriving:
+    """Prints a text while its tokens arrive (called with all of them so far).
+    A character whose bytes are spread over tokens is printed with its last;
+    what would control the terminal is not let through."""
+
+    def __init__(self, tokenizer):
+        self._decode, self._context, self._shown = tokenizer.decode, 0, 0
+
+    def __call__(self, ids: List[int], end: bool = False) -> None:
+        before = self._decode(ids[self._context:self._shown])
+        now = self._decode(ids[self._context:])       # with what came before it: spaces depend on it
+        if len(now) > len(before) and (end or not now.endswith("\ufffd")):
+            new = re.split(r"([\n\t])", now[len(before):].replace("\r\n", "\n"))
+            print("".join(s if s in "\n\t" else clean(s) for s in new), end="", flush=True)
+            self._context, self._shown = self._shown, len(ids)
 
 
 class ProtectedNamespace(dict):
@@ -126,6 +155,8 @@ class Quit(Exception):
 
 class Session:
     PROTECTED = {"prompts", "env", "inspect", "last", "help", "struct"}
+    #: the most tokens an answer in CHAT mode has
+    answer_tokens = 2048
 
     def __init__(self, model, show_tokens: Callable[[TokenView], None]):
         import torch
@@ -133,6 +164,7 @@ class Session:
         import witt
         self.model, self.tokenizer = model, model.tokenizer
         self.prompts = PromptList()
+        self._chat = None                       # the conversation of CHAT mode, as it is now
         self._show_tokens = show_tokens
         self._inputs = itertools.count(1)
         self._shown: List[Any] = []             # views already displayed by this command
@@ -161,6 +193,37 @@ class Session:
         self.prompts.append(prompt)
         return prompt
 
+    def reply(self, message: str) -> None:
+        """One turn in CHAT mode: the model's answer to a message, printed as it
+        is generated. The conversation is one entry of ``prompts``: with every
+        turn the chat that has it takes the place of the one before. A turn
+        that is interrupted, or fails, leaves the conversation as it was."""
+        import witt
+        before = self._chat
+        chat = (self.model.chat([{"role": "user", "content": message}]) if before is None
+                else before.add_user(message))
+        answer, show = chat.generate(self.answer_tokens, stop=True), Arriving(self.tokenizer)
+        try:
+            witt.monitor(answer).run(lambda ev: show(ev.token_ids))
+            ids = answer.token_ids
+            ended = ids[-1] in self.model.eos_ids
+            show(ids[:-1] if ended else ids, end=True)   # the last token is not fed back: no event has it
+        except BaseException:
+            print("\n[this turn is not kept]")
+            raise
+        print("" if ended else f"\n[cut after {len(ids)} tokens: env.answer_tokens]")
+        self._chat = chat.add_assistant(answer)
+        at = next((i for i, p in enumerate(self.prompts) if p is before), None)
+        if at is None:
+            self.prompts.append(self._chat)
+        else:
+            self.prompts[at] = self._chat
+
+    def end_chat(self) -> None:
+        """CHAT mode was left: the next message starts a conversation. The one
+        so far stays in ``prompts``."""
+        self._chat = None
+
     def inspect(self, what) -> Any:
         """Show the tokens of a prompt, a generation, a text, or each of several."""
         if isinstance(what, (list, tuple)) or type(what).__name__ in ("PromptGroup", "GroupGeneration"):
@@ -177,7 +240,12 @@ class Session:
         return view
 
     def generate(self, prompt, max_new_tokens: int = 32, **options) -> str:
-        """The prompt's text and its continuation, with the prompt's edits applied."""
+        """The prompt's text and its continuation (up to where the model ends
+        it), with the prompt's edits applied. ``prompt`` may be a text."""
+        if isinstance(prompt, str):
+            prompt = self.model.prompt(prompt)
+        if not options.get("latent"):
+            options.setdefault("stop", True)
         return prompt.text + prompt.generate(max_new_tokens, **options).text
 
     def structure(self) -> None:

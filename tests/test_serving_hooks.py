@@ -291,3 +291,80 @@ def test_a_forward_whose_planning_fails_fails_its_requests(setup, monkeypatch):
     assert rt.begin_forward([wid], [(0, 0, 3)]) is None
     (mf,) = rt.finish_many([(wid, 3)])
     assert "planning this forward failed" in mf["error"] and "out of device memory" in mf["error"]
+
+
+# -- a forward that only reads ends after the last layer it needs ---------------------------
+
+@pytest.fixture
+def ran(setup):
+    """The decoder layers whose computation ran, in order."""
+    log = []
+    for i, layer in enumerate(setup[0].model.layers):
+        layer.mlp.register_forward_hook(lambda *_, i=i: log.append(i))
+    return log
+
+
+def test_a_forward_that_only_reads_stops_after_the_last_layer_it_needs(setup, ran):
+    """Every site, read alone: the same numbers, bit for bit, as in a whole
+    forward, from the layers up to the one that reaches the site."""
+    m, runner, store = setup
+    rt, ids = FusedRuntime(), torch.tensor([3, 1, 4, 1, 5])
+    (whole,) = run(runner, store, rt, [(ids, WireProgram(reads=read_all(5)))])
+    assert ran == [0, 1, 2]
+    for site in SITES:
+        module, l = site.split(".")
+        del ran[:]
+        read = WireRead(site, int(l), module, Positions.range(0, 5))
+        (got,) = run(runner, store, rt, [(ids, WireProgram(reads=[read], output=False))])
+        assert torch.equal(got[site], whole[site]), site
+        assert ran == list(range(min(rt.available[int(l), module], L - 1) + 1)), site
+    assert rt.available[0, "attn_out"] == 0 and rt.available[0, "resid_post"] == 1     # the next norm completes it
+
+
+def test_a_forward_is_as_deep_as_its_deepest_request(setup, ran):
+    m, runner, store = setup
+    rt, a, b = FusedRuntime(), torch.tensor([3, 1, 4]), torch.tensor([9, 2])
+
+    def reads(module, output=False):
+        return WireProgram(reads=[WireRead("h", 0, module, Positions.range(0, 2))], output=output)
+    shallow = run(runner, store, rt, [(a, reads("attn_out")), (b, reads("attn_out"))])
+    assert ran == [0]
+    del ran[:]
+    deeper = run(runner, store, rt, [(a, reads("attn_out")), (b, reads("mlp_out"))])
+    assert ran == [0, 1] and torch.equal(deeper[0]["h"], shallow[0]["h"])
+    del ran[:]
+    whole = run(runner, store, rt, [(a, reads("attn_out")), (b, reads("attn_out", output=True))])
+    assert ran == [0, 1, 2] and torch.equal(whole[1]["h"], shallow[1]["h"])     # one of them generates
+    # An edit counts as the reads do: it has to be applied where it was planned.
+    del ran[:]
+    edit = WireOp(1, "attn_out", Positions.range(0, 1), "scale", scale=2.0)
+    run(runner, store, rt, [(a, WireProgram(ops=[edit], reads=reads("attn_out").reads, output=False))])
+    assert ran == [0, 1]
+
+
+def test_what_a_forward_stops_after_is_each_requests_whole_program(setup):
+    """A prefill in chunks: a chunk nothing is read in still computes the layers
+    a later chunk's reads attend through. An ordinary request, a program that
+    could not be loaded, or tensor parallelism: the whole model."""
+    m, runner, store = setup
+    rt, bundle = FusedRuntime(), new_bundle()
+    wid, other = bundle_rid(bundle, 0), bundle_rid(bundle, 1)
+    read = WireProgram(reads=[WireRead("h", 0, "resid_post", Positions.list([6]))], output=False)
+    store.put_bundle(bundle, {wid: read, other: read})
+    rt.attach(runner)
+    assert [rt.begin_forward([wid], [(0, p, 4)]).stop_after for p in (0, 4)] == [1, 1]
+    assert rt.begin_forward([wid, None], [(0, 0, 4), (4, 0, 2)]).stop_after is None
+    assert rt.begin_forward([wid, "witt-lost.0"], [(0, 0, 4), (4, 0, 2)]).stop_after is None
+    rt.tp_size = 2
+    assert rt.begin_forward([wid], [(0, 0, 4)]).stop_after is None
+    assert rt.states[wid].forwards == 5 and rt.states[wid].short_forwards == 2
+
+
+def test_removing_the_runtime_gives_the_layers_back(setup):
+    m, runner, store = setup
+    rt = FusedRuntime()
+    rt.attach(runner)
+    assert all("forward" in vars(layer) for layer in m.model.layers)
+    for h in rt._handles:
+        h.remove()
+    assert not any("forward" in vars(layer) for layer in m.model.layers)

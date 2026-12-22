@@ -11,7 +11,7 @@ export function theme({ colour = true, legacy = false } = {}) {
   const sgr = (code) => (colour ? (s) => (s ? `${ESC}${code}m${s}${ESC}0m` : s) : (s) => s);
   return {
     dim: sgr("2"), bold: sgr("1"), error: sgr("38;5;203"),
-    command: sgr("38;5;75"), instruct: sgr("38;5;215"), accent: sgr("38;5;141"),
+    command: sgr("38;5;75"), instruct: sgr("38;5;215"), chat: sgr("38;5;114"), accent: sgr("38;5;141"),
     border: sgr("38;5;244"),
     gutter: legacy ? "└" : "⎿",
     frames: legacy ? ["|", "/", "-", "\\"] : ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],

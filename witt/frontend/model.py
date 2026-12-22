@@ -83,16 +83,20 @@ class Model:
         dtype, device: of the activations, as ``witt.load`` chose them.
         cache_bytes: the size limit of the store of hidden states (``witt.store``).
         tokenizer: used instead of the checkpoint's own.
+        trust_remote_code: run the code the checkpoint brings along.
     """
     def __init__(self, path: str, forward: "Backend", grad: Optional["Backend"] = None, *,
                  dtype: torch.dtype = torch.float32, device: str = "cpu",
-                 cache_bytes: int = 4 << 30, tokenizer=None):
+                 cache_bytes: int = 4 << 30, tokenizer=None, trust_remote_code: bool = False):
         from transformers import AutoConfig, AutoTokenizer
 
         self.path, self.dtype, self.device = path, dtype, device
-        self.tokenizer = tokenizer or AutoTokenizer.from_pretrained(path)
-        self.spec = ModelSpec.from_hf_config(AutoConfig.from_pretrained(path), name=path)
-        self.eos_ids = _eos_ids(path, self.tokenizer)   # where Generation.text stops
+        self.tokenizer = tokenizer or AutoTokenizer.from_pretrained(
+            path, trust_remote_code=trust_remote_code)
+        config = AutoConfig.from_pretrained(path, trust_remote_code=trust_remote_code)
+        self.spec = ModelSpec.from_hf_config(config, name=path)
+        #: where a generation's text ends, and the generation itself with ``stop=True``
+        self.eos_ids = _eos_ids(path, self.tokenizer, config)
         # Weak: a prompt nobody holds (no tensor, value or generation rooted in it)
         # is dropped, and the executor forgets its captures and samples with it.
         self._live: "weakref.WeakValueDictionary[str, Any]" = weakref.WeakValueDictionary()
@@ -356,17 +360,18 @@ NO_GRAD = {
 }
 
 
-def _eos_ids(path: str, tokenizer) -> frozenset:
-    """End-of-sequence ids: the tokenizer's and the generation config's (a chat
-    model ends its turn with its own, e.g. Qwen's <|im_end|>)."""
-    ids = set() if tokenizer.eos_token_id is None else {tokenizer.eos_token_id}
+def _eos_ids(path: str, tokenizer, config) -> frozenset:
+    """End-of-sequence ids: the tokenizer's, the model config's and the
+    generation config's (a chat model ends its turn with its own, e.g. Qwen's
+    <|im_end|>). The serving engines end a generation at any of them too."""
+    found = [tokenizer.eos_token_id, getattr(config, "eos_token_id", None)]
     try:
         from transformers import GenerationConfig
-        eos = GenerationConfig.from_pretrained(path).eos_token_id
-        ids |= set(eos) if isinstance(eos, (list, tuple)) else ({eos} if eos is not None else set())
+        found.append(GenerationConfig.from_pretrained(path).eos_token_id)
     except (OSError, ValueError):                 # no generation config
         pass
-    return frozenset(ids)
+    return frozenset(i for eos in found if eos is not None
+                     for i in (eos if isinstance(eos, (list, tuple)) else [eos]))
 
 
 def _is_generation(v) -> bool:
@@ -406,13 +411,13 @@ def _rebuild(x, results):
     return next(results)
 
 
-def _delivered(value, t) -> torch.Tensor:
-    """A computed value as its tensor promised it: that shape and dtype, on the
-    CPU, and the caller's own (not a view of the capture cache). Differentiable
-    values stay on their graph."""
+def _delivered(value, t, shape: bool = True) -> torch.Tensor:
+    """A computed value as its tensor promised it: that shape (``shape``: it
+    promised one) and dtype, on the CPU, and the caller's own (not a view of the
+    capture cache). Differentiable values stay on their graph."""
     if not isinstance(value, torch.Tensor):
         value = torch.as_tensor(value)
-    if tuple(value.shape) != tuple(t.shape):
+    if shape and tuple(value.shape) != tuple(t.shape):
         raise RuntimeError(f"witt computed a value of shape {tuple(value.shape)} for a tensor "
                            f"of shape {tuple(t.shape)}: please report this")
     owned = value.requires_grad

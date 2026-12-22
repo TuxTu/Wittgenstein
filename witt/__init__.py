@@ -17,6 +17,7 @@ plugin from this package in every process.
 """
 from .core.sites import MODULES
 from .errors import BackendError, CompileError, EditError, SiteError, WireError, WittError
+from .frontend.chat import Chat
 from .frontend.model import Model, chat, compute, current, prompt, prompts, token
 from .frontend.monitor import Event, Monitor, monitor
 from .frontend.roots import ALL, GEN, Generation, Prompt, Span
@@ -28,7 +29,8 @@ from .sae import SAE
 _register_einops()
 
 __all__ = [
-    "load", "Model", "prompt", "prompts", "chat", "token", "current", "ActivationRef", "Prompt", "Generation", "compute", "monitor", "Monitor", "Event",
+    "load", "Model", "prompt", "prompts", "chat", "token", "current", "ActivationRef",
+    "Prompt", "Chat", "Generation", "compute", "monitor", "Monitor", "Event",
     "GEN", "ALL", "Span", "SAE", "MODULES",
     "WittError", "SiteError", "EditError", "CompileError", "WireError", "BackendError",
 ]

@@ -16,11 +16,12 @@ import warnings
 import pytest
 import torch
 
-from conftest import (HAS_CUDA, SERVING, at, encode, everywhere, natural_pins, random_sae,
+from conftest import (HAS_CUDA, LAYER_MODULES, SERVING, at, encode, everywhere, natural_pins, random_sae,
                       serving_backend, strictly_ordered_bf16)
 from witt import lowrank
 from witt.backends.base import BackendError, BackendRequest
 from witt.ir import Sampling
+from witt.transforms import Transform
 from witt.wire import Positions, WireOp, WireProgram, WireRead
 
 pytestmark = pytest.mark.skipif(not HAS_CUDA, reason="needs a usable CUDA GPU")
@@ -305,6 +306,31 @@ def test_clean_neighbor_is_bitwise_unaffected(eng, tokenizer):
         assert SERVING == "vllm" and diff <= 0.05 * (1 + float(b.abs().max())), (name, diff)
 
 
+def test_a_run_that_only_reads_ends_after_the_deepest_layer_it_needs(eng, tokenizer):
+    """The same vectors, bit for bit, as from the whole model, which one
+    generated token asks for. Both alone and in a batch with requests that
+    generate, whose tokens stay what they were."""
+    ids, spec = encode(tokenizer, PROMPT), eng.spec
+    l, last = at(spec, 0.3), spec.n_layers - 1
+    program = WireProgram(ops=[WireOp(0, "resid_post", Positions.list([1]), "scale", scale=2.0)],
+                          reads=[WireRead(m, l, m, Positions.range(0, len(ids)))
+                                 for m in LAYER_MODULES if spec.missing(l, m) is None])
+    short, whole = run(eng, ids, program), run(eng, ids, program, n=1)
+    assert short.meta["short_forwards"] == short.meta["forwards"] >= 1
+    assert whole.meta["short_forwards"] == 0
+    for name in short.result.reads:
+        assert torch.equal(short.result[name], whole.result[name]), name
+    end = WireProgram(reads=[WireRead("h", last, "final_norm", Positions.list([2]))])
+    assert run(eng, ids, end).meta["short_forwards"] == 0         # it needs every layer
+    plain = run(eng, ids, n=6).output_ids
+    mixed = eng.execute([BackendRequest(ids, program), BackendRequest(ids, WireProgram(), max_new_tokens=6),
+                         BackendRequest(ids, end, max_new_tokens=6), BackendRequest(ids, program)])
+    assert mixed[1].output_ids == plain == mixed[2].output_ids
+    for res in (mixed[0], mixed[3]):
+        for name in short.result.reads:
+            close(f"batched {name}", res.result[name], whole.result[name], cos=0.99, rel=0.05)
+
+
 def test_chunked_prefill_matches_oracle(eng, oracle, tokenizer):
     text = " ".join(f"item {i} is {i * 7 % 13}." for i in range(40))
     ids = encode(tokenizer, text)
@@ -454,7 +480,6 @@ def test_print_error_statistics():
 def test_logits_and_transforms_match_the_torch_backend(eng, torch32, tokenizer):
     """Logits rows and every plugin-side transform, against the fp32 torch backend
     (itself checked against transformers' own logits)."""
-    from witt.transforms import Transform
     ids = encode(tokenizer, PROMPT)
     spec, P, last = eng.spec, len(ids), eng.spec.n_layers - 1
     every, tail = Positions.range(0, P), Positions.range(P - 3, P)
@@ -557,3 +582,80 @@ def test_a_seed_fixes_the_sample(eng, tokenizer):
     a, b, _ = eng.execute([req(ids, 7), req(ids, 7), req(other, None)])
     alone = eng.execute([req(ids, 7)])[0]
     assert a.output_ids == b.output_ids == alone.output_ids
+
+
+# -- generations that end, and conversations ------------------------------------------------
+
+def a_token_in(out):
+    """Of a generation's tokens, one it had not generated before (the first, if it repeats itself)."""
+    return next((t for i, t in enumerate(out) if i >= 3 and t not in out[:i]), out[0])
+
+
+def test_a_request_ends_at_its_stop_token(eng, tokenizer):
+    ids, other = encode(tokenizer, PROMPT), encode(tokenizer, "One, two, three")
+    P, l = len(ids), at(eng.spec, 0.5)
+    reads = [WireRead("all", l, "resid_post", Positions.range(0, None)),
+             WireRead("last", eng.spec.n_layers - 1, "logits", Positions.range(P, None),
+                      transform=Transform.topk(2))]
+    program = WireProgram(reads=reads)
+    end = a_token_in(run(eng, ids, program, n=24).output_ids)
+    for prog in (program, WireProgram()):                # instrumented, and an ordinary request
+        a, b, c = eng.execute([BackendRequest(ids, prog, max_new_tokens=24, stop=(end,)),
+                               BackendRequest(ids, prog, max_new_tokens=24),
+                               BackendRequest(other, WireProgram(), max_new_tokens=3, stop=(end,))])
+        assert end not in a.output_ids[:-1]              # it ends at the first one, which is its last
+        assert a.output_ids[-1] == end or len(a.output_ids) == 24
+        assert len(b.output_ids) == 24 and 1 <= len(c.output_ids) <= 3
+        if prog is program:
+            n = len(a.output_ids)
+            assert a.result.positions("all").tolist() == list(range(P + n - 1))
+            assert a.result.positions("last").tolist() == list(range(P, P + n - 1))
+            assert b.result["all"].shape[0] == P + 23
+
+
+def test_a_generation_that_may_end_is_watched_live(eng, model_name):
+    import witt
+    m, l = witt.load(model_name, engine=eng), at(eng.spec, 0.5)
+    ps = m.prompts([PROMPT, "One, two, three"])
+    end = a_token_in(ps[0].generate(24).token_ids)
+    gg = ps.generate(24, stop=end)
+    mon = witt.monitor(gg, h=lambda g: g[:][l].resid_post, n=lambda g: g[:][l].resid_post.norm(dim=-1))
+    seen = {0: [], 1: []}
+    for ev in mon:
+        seen[ev.member].append((ev.token, ev["h"], ev["n"]))
+    for i, g in enumerate(gg.generations):
+        ids = g.token_ids
+        assert ids[-1] in g.run.stop or len(ids) == 24
+        assert [t for t, *_ in seen[i]] == ids[:-1] and mon.values["h"][i].shape == (len(ids) - 1, m.d_model)
+        if len(ids) > 1:
+            assert torch.equal(torch.stack([h for _, h, _ in seen[i]]).float(), mon.values["h"][i].float())
+        assert torch.equal(g[:][l].resid_post.cpu(), mon.values["h"][i]) and not m.last.executed
+
+
+def test_a_conversation_goes_on_without_computing_it_again(eng, model_name):
+    import witt
+    m, l = witt.load(model_name, engine=eng), at(eng.spec, 0.5)
+    if getattr(m.tokenizer, "chat_template", None) is None:
+        pytest.skip("no chat template")
+    g = torch.Generator().manual_seed(0)
+    c = m.chat([{"role": "user", "content": "Name the capital of Australia."}])
+    v = torch.randn(m.d_model, generator=g)
+    c[witt.GEN][l].resid_post += 0.1 * v / v.norm() * float(c[-1][l].resid_post.norm())
+    first = c[:][l].resid_post.cpu()
+    answer = c.generate(24, stop=True)
+    states = answer[:][l].resid_post.cpu()
+    d = c.add_assistant(answer)
+    shared = next((i for i, (x, y) in enumerate(zip(c.token_ids + answer.token_ids[:-1], d.token_ids)) if x != y),
+                  len(c) + len(states))
+    if not m.spec.rope_by_length:
+        assert torch.equal(d[:shared][l].resid_post.cpu(), torch.cat([first, states])[:shared])
+        assert not m.last.executed                       # both were kept
+    e = d.add_user("And of Peru?")
+    new = m.prompt(e.token_ids)
+    for r in e.edits:                                    # of the answer; the last is of what comes next
+        if r.tokens.stop is not None:
+            new[r.tokens.start:r.tokens.stop][l].resid_post += 0.1 * v / v.norm() * float(first[-1].float().norm())
+    if m.spec.moe_layers:
+        return                                           # (which experts a near-tie picks may differ)
+    close("chat", e[:][l].resid_post.cpu(), new[:][l].resid_post.cpu())
+    assert len(e.generate(8, stop=True).token_ids) <= 8

@@ -131,9 +131,16 @@ class State:
     patches: List[Patch]
     max_new_tokens: int = 0
     sampling: Sampling = GREEDY
+    stop: Tuple[int, ...] = ()
     latent: int = 0
     latent_from: Optional[Tuple[int, str]] = None
+    #: everything the plan may read of it
     coverage: Dict[CaptureKey, _Coverage] = field(default_factory=dict)
+    #: of that, what is needed in this call: what the wants read, and (the
+    #: executor adds it) what the edits' values of the states that run read
+    asked: Dict[CaptureKey, _Coverage] = field(default_factory=dict)
+    #: what its own edits' values read: needed only when it runs
+    sources: List[Tuple[StateKey, CaptureKey, Positions]] = field(default_factory=list)
     deps: Set[StateKey] = field(default_factory=set)
     differentiable: bool = False
     parametric: bool = False
@@ -141,10 +148,23 @@ class State:
     #: None: everything it is read at)
     fetch: Optional[Dict[CaptureKey, Positions]] = None
 
+    def ask(self, ck: CaptureKey, pos: Positions) -> None:
+        """These entries are needed in this call."""
+        self.asked.setdefault(ck, _Coverage()).add(pos)
+
+    def absorb(self, other: "State") -> None:
+        """Serve what is read of ``other`` too: a state of the same tokens and edits."""
+        for mine, theirs in ((self.coverage, other.coverage), (self.asked, other.asked)):
+            for ck, cov in theirs.items():
+                mine.setdefault(ck, _Coverage()).merge(cov)
+        self.sources += other.sources
+        self.deps |= other.deps
+
     def sample_as(self, r: Run) -> None:
         """Generate as the run says."""
         self.max_new_tokens = max(self.max_new_tokens, r.max_new_tokens)
-        self.sampling, self.latent, self.latent_from = r.sampling, r.latent, r.latent_from
+        self.sampling, self.stop = r.sampling, r.stop
+        self.latent, self.latent_from = r.latent, r.latent_from
 
     @property
     def torch_only(self) -> bool:
@@ -198,6 +218,12 @@ class State:
             need = max(need, pos.last + 1 + scored)          # ... and the token a score is of
         return min(need, n)
 
+    def deepest_layer(self, ops: Sequence[WireOp]) -> int:
+        """The last layer the blank entries (``fetch``) depend on: the same rule
+        along the layers. An edit after it changes nothing that is returned,
+        and a run may end there. A state fed back is read too, at its source."""
+        return max([ck.layer for ck in self.fetch] + [o.source[0] for o in ops if o.kind == "feedback"])
+
 
 @dataclass
 class Plan:
@@ -247,7 +273,7 @@ def plan(prompts: Mapping[str, Prompt], wants: Sequence[Value], runs: Sequence[R
     p = _Planner(prompts, spec, runs, known_runs)
     for r in runs:
         p.state(StateKey(r.prompt, r.version, r.id)).sample_as(r)
-    p.close([rd for w in wants for rd in reads_in(w)])
+    p.close([(None, rd) for w in wants for rd in reads_in(w)])
     states = p.states
     stages = _stages(states)
     _mark_differentiable(stages, states, differentiable)
@@ -291,13 +317,14 @@ class _Planner:
             st.deps.add(self.state(StateKey(p.extends.prompt, p.extends.version, p.extends.id)).key)
         return st
 
-    def close(self, reads: List[Read]) -> None:
-        """Capture ``reads``, then the reads inside every needed state's patch
-        values, until no new state appears."""
+    def close(self, reads: List[Tuple[Optional[State], Read]]) -> None:
+        """Capture ``reads`` (with the state whose edit's value reads it; None:
+        a want), then the reads inside every needed state's patch values, until
+        no new state appears."""
         seen: Set[StateKey] = set()
         while True:
-            for rd in reads:
-                _add_capture(self.state(state_key(rd)), rd, self.spec)
+            for by, rd in reads:
+                _add_capture(self.state(state_key(rd)), rd, self.spec, by)
             reads = []
             for key, st in list(self.states.items()):
                 if key in seen:
@@ -312,7 +339,7 @@ class _Planner:
                         if (dep[0], dep[1]) == (key[0], key[1]):
                             raise CompileError(f"{fmt_state(key)} reads itself at its own version")
                         st.deps.add(dep)
-                        reads.append(rd)
+                        reads.append((st, rd))
             if not reads:                            # every state is seen: none was added
                 return
 
@@ -389,9 +416,7 @@ def _ride_along(states: Dict[StateKey, State]) -> Dict[StateKey, StateKey]:
         # An attention pattern is as wide as the run's positions: not merged.
         if target is None or st.max_new_tokens or st.on_torch or st.prompt.extends is not None:
             continue
-        for ck, cov in st.coverage.items():
-            states[target].coverage.setdefault(ck, _Coverage()).merge(cov)
-        states[target].deps |= st.deps
+        states[target].absorb(st)
         alias[key] = target
         del states[key]
     if alias:
@@ -436,7 +461,9 @@ def capture_name(key: CaptureKey) -> str:
             + ("!grad" if grad else ""))
 
 
-def _add_capture(st: State, rd: Read, spec: ModelSpec) -> None:
+def _add_capture(st: State, rd: Read, spec: ModelSpec, by: Optional[State] = None) -> None:
+    """``rd`` may be read of ``st``: asked for by a want, or (``by``) by an edit's
+    value of a state, which needs it only when that state runs."""
     region, keys = rd.region, st.computed_limit()
     pos = token_positions(region.tokens, len(st.prompt))
     problem = cols_problem(spec, region.module, region.cols, keys)
@@ -448,7 +475,12 @@ def _add_capture(st: State, rd: Read, spec: ModelSpec) -> None:
         raise CompileError(f"{region.module}: {problem}")
     for layer in resolve_layers(region.layers, spec.n_layers):
         check_site(spec, layer, region.module)
-        st.coverage.setdefault(capture_key(rd, layer), _Coverage()).add(pos)
+        ck = capture_key(rd, layer)
+        st.coverage.setdefault(ck, _Coverage()).add(pos)
+        if by is None:
+            st.ask(ck, pos)
+        else:
+            by.sources.append((st.key, ck, pos))
 
 
 def _check_patch(patch: Patch, prompts: Dict[str, Prompt], spec: ModelSpec) -> None:

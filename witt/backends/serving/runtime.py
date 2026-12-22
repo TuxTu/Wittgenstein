@@ -42,6 +42,16 @@ gather is not guarded. Every rank must enter a collective: one that caught an
 error and skipped it would leave the others waiting, so an error there is
 fatal either way.
 
+Stopping early. A forward whose requests all only read (``WireProgram.output``
+is False: nobody uses the engine's tokens) ends after the last layer they need:
+the layers after it hand on what it returned (``hooks.Passable``), and the
+engine samples from a state it then throws away. The depth is each request's
+own, from its whole program: a prefill in chunks computes, in every chunk, the
+layers a later chunk's reads attend through. The keys and values of the skipped
+layers are never read: no other request can match this one's (its cache salt),
+and its own reads need no layer that deep. One ordinary request, or one that
+generates, and the forward runs whole.
+
 No silent skips: every site with planned work must run exactly once per forward,
 on a tensor holding the forward's full batch, or the requests with work there
 fail. This is what turns an inactive hook, or a model path that bypasses one,
@@ -69,7 +79,7 @@ from .forward import (DevicePlan, DeviceTransform, ForwardCtx, LoadedOp, LoadedR
                       plan_request)
 from .forward import cols as _cols
 from .graph import ResidentSites
-from .hooks import Binding, install, stream_join
+from .hooks import Binding, Passable, install, stream_join
 from .store import Store, bundle_of, to_inline
 
 log = logging.getLogger("witt.serving")
@@ -100,7 +110,9 @@ class Runtime:
         self.dtype: Optional[torch.dtype] = None
         self.device = None
         self.unsupported: Optional[str] = None
-        self.available: Set[Site] = set()
+        #: the sites of this model, and the layer whose run reaches each (a fused
+        #: norm completes the layer before it; n_layers: after the last layer)
+        self.available: Dict[Site, int] = {}
         self.bindings: List[Binding] = []
         self.batch_first = False
         self._handles: List[Any] = []
@@ -150,7 +162,7 @@ class Runtime:
             return
         for h in self._handles:
             h.remove()
-        self._handles, self.bindings, self.available = [], [], set()
+        self._handles, self.bindings, self.available = [], [], {}
         self._attached_model, self.batch_first = model, False
         self.store = Store.from_env()
         self.device, self.dtype = runner.device, runner.dtype
@@ -192,11 +204,12 @@ class Runtime:
             # Under tensor parallelism this is the rank's vocabulary shard; logits
             # rows are gathered across ranks before anything else touches them.
             self.lm_head = weight if self.tp_size > 1 else weight[:self.spec.vocab_size]
-            self.available.add((last, "logits"))
+            self.available[(last, "logits")] = last + 1
         found = arch.find(model, model, tuple(layout.sites.get("final_norm", ())) + FINAL_NORMS)
         self.final_norm = None if found is None else found[1]
         try:
             self._handles = install(self, self.bindings)
+            self._handles += [Passable(self, i, layer) for i, layer in enumerate(layers)]
         except Exception as e:  # noqa: BLE001
             self.unsupported = f"installing hooks failed: {e}"
             return
@@ -209,7 +222,7 @@ class Runtime:
             logits = (last, "logits") if module == "final_norm" else None
             self.bindings.append(Binding(m, anchor, (i, module), logits=logits,
                                          batch_first=self.batch_first))
-            self.available.add((i, module))
+            self.available[(i, module)] = last + 1 if module == "final_norm" else i
             local = getattr(m, "input_size_per_partition", None)
             if self.tp_size > 1 and module in ("attn_z", "mlp_act") and local:
                 # A row-parallel projection's input is this rank's column shard.
@@ -218,11 +231,12 @@ class Runtime:
         if module == "final_norm":                    # completes the last layer
             comp, site = stream_join("attn", last + 1)
             b = Binding(m, anchor, site, comp=comp, out=(last, "final_norm"), logits=(last, "logits"))
+            i = last + 1
         else:                                         # resid_pre completes the previous layer
             comp, site = stream_join("attn" if module == "resid_pre" else "ffn", i)
             b = Binding(m, anchor, site, comp=comp)
         self.bindings.append(b)
-        self.available.update(s for s in (b.site, b.comp, b.out) if s is not None)
+        self.available.update({s: i for s in (b.site, b.comp, b.out) if s is not None})
 
     # -- request state ---------------------------------------------------------
     def _state(self, rid: str) -> RequestState:
@@ -320,12 +334,14 @@ class Runtime:
                 if program.spec.get(k) != mine[k]:
                     raise ValueError(f"program compiled for {k}={program.spec.get(k)}, "
                                      f"model has {mine[k]}")
-        for site in [(o.layer, o.module) for o in program.ops] + \
-                    [(r.layer, r.module) for r in program.reads]:
+        sites = program.sites()
+        for site in sites:
             if site not in self.available:
                 raise ValueError(f"{site[1]}[{site[0]}] cannot be reached on "
                                  f"{type(self._attached_model).__name__} in {self.engine}: "
                                  "no module anchors it")
+        if not program.output:
+            s.last_layer = max((self.available[site] for site in sites), default=0)
         for op in program.ops:
             if op.kind == "feedback":
                 self._load_feedback(s, op)
@@ -394,12 +410,13 @@ class Runtime:
         read_specs: Dict[Tuple, List[Tuple]] = {}
         states: List[RequestState] = []
         spans: List[Tuple[RequestState, int, int, int]] = []     # live: (state, row0, pos0, n)
+        depths: List[Optional[int]] = []                 # the last layer each needs; None: all
         for rid, (row0, pos0, n) in zip(rids, layout):
-            if rid is None:
+            s = None if rid is None else self._state(rid)
+            if s is None or s.error is not None:         # ordinary, or run as an ordinary one
+                depths.append(None)
                 continue
-            s = self._state(rid)
-            if s.error is not None:
-                continue
+            depths.append(s.last_layer)
             try:
                 plan_request(s, row0, pos0, n, op_specs, read_specs)
             except Exception as e:  # noqa: BLE001
@@ -443,12 +460,25 @@ class Runtime:
                 self.plan_hits += 1
             positions = {id(plan.read_groups[k]): [pos for _, _, _, pos in items]
                          for k, items in read_specs.items()}
-            return ForwardCtx(sites=plan.sites, states=states,
+            stop = self._stop_after(depths)
+            for s in states:
+                s.short_forwards += stop is not None
+            return ForwardCtx(sites=plan.sites, states=states, stop_after=stop,
                               rows=sum(n for _, _, n in layout), positions=positions, tokens=tokens)
         except Exception as e:  # noqa: BLE001 — never raise into the engine; never skip silently
             for s in states:
                 s.fail(f"planning this forward failed: {e}\n{traceback.format_exc()}")
             return None
+
+    def _stop_after(self, depths: Sequence[Optional[int]]) -> Optional[int]:
+        """The last layer a forward has to run, given the last each request
+        needs; None when that is all of them. Not under tensor parallelism:
+        every rank must run the same layers, and a rank that failed to load a
+        program would not know to stop."""
+        if self.tp_size > 1 or None in depths:
+            return None
+        last = max(depths)
+        return last if last < self.spec.n_layers - 1 else None
 
     def end_forward(self, ctx: ForwardCtx) -> None:
         """Fail the requests whose planned work did not run, then move this
@@ -658,6 +688,7 @@ class Runtime:
             if rid in self.live.errors:
                 s.fail(self.live.errors.pop(rid))
             manifest: Dict[str, Any] = {"rid": s.rid, "error": s.error, "forwards": s.forwards,
+                                        "short_forwards": s.short_forwards,
                                         "eager_forwards": s.eager_forwards,
                                         "graph_forwards": s.graph_forwards,
                                         # this engine process's counts since it started

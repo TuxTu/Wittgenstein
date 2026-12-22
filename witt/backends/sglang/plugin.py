@@ -70,9 +70,10 @@ class SGLangRuntime(Runtime):
                     raise ValueError("stage boundaries are shared across layers")
                 seen.add(id(b))
                 b._witt_tag = tag
-        last = len(layers) - 1
-        self.available |= {(0, "embed"), (last, "final_norm")} | {
-            (i, m) for i in range(len(layers)) for m in ("attn_out", "resid_mid", "mlp_out", "resid_post")}
+        n = len(layers)
+        joins = [(hooks.stream_join(stage, i), i) for i in range(n) for stage in ("attn", "ffn")]
+        joins += [(hooks.stream_join("attn", n), n), (((n - 1, "final_norm"),), n)]
+        self.available.update({site: i for sites, i in joins for site in sites if site is not None})
         return layers, arch.SGL_STAGED
 
     def parallel(self) -> Tuple[int, int, Optional[str]]:

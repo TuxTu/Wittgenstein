@@ -31,7 +31,7 @@ from .core.sites import CANONICAL_MODULES, ModelSpec, check_site, cols_problem
 from .packing import pack, unpack
 from .transforms import Transform
 
-FORMAT_VERSION = 5
+FORMAT_VERSION = 6
 
 #: Under this name, live rows carry the input token at each of their positions.
 TOKENS = "__tokens__"
@@ -297,9 +297,14 @@ class WireRead:
 
 @dataclass
 class WireProgram:
+    """One request's edits and reads. ``output``: what the engine itself returns
+    for the request (tokens, their log-probabilities) is used too. False: the
+    reads are all of it, so a run may end after the last layer they need."""
+
     ops: List[WireOp] = field(default_factory=list)
     reads: List[WireRead] = field(default_factory=list)
     spec: Optional[Dict[str, Any]] = None  # model fingerprint, checked by the backend
+    output: bool = True
 
     def to_payload(self) -> Dict[str, Any]:
         return {
@@ -307,6 +312,7 @@ class WireProgram:
             "ops": [o.to_payload() for o in self.ops],
             "reads": [r.to_payload() for r in self.reads],
             "spec": self.spec,
+            "output": self.output,
         }
 
     @classmethod
@@ -316,7 +322,7 @@ class WireProgram:
         return cls(
             ops=[WireOp.from_payload(o) for o in d["ops"]],
             reads=[WireRead.from_payload(r) for r in d["reads"]],
-            spec=d.get("spec"),
+            spec=d.get("spec"), output=d["output"],
         )
 
     def to_bytes(self) -> bytes:

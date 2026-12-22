@@ -1,16 +1,18 @@
 """
-The REPL: two modes over one session.
+The REPL: three modes over one session.
 
-    >>>   COMMAND    Python, in a namespace with the model and the stored prompts
-    >     INSTRUCT   a text, stored as a prompt and shown token by token
+    >>>    COMMAND    Python, in a namespace with the model and the stored prompts
+    >      INSTRUCT   a text, stored as a prompt and shown token by token
+    chat>  CHAT       a message, answered by the model; the conversation is stored too
 
-ESC switches between them. There are three ways to show it:
+ESC goes from one to the next. There are three ways to show it:
 
 ``run_inline``   in the terminal as it is, like the Python prompt: output stays
                  in the terminal's own scrollback (the default)
 ``run_screen``   full screen: content scrolled by the wheel, redrawn on resize
 ``run_plain``    no terminal: lines in, results out (a line that starts with
-                 ``> `` is an INSTRUCT prompt; with ``--instruct``, every line)
+                 ``> `` is an INSTRUCT prompt, one that starts with ``chat> `` a
+                 message; with ``--instruct`` or ``--chat``, every line)
 """
 from __future__ import annotations
 
@@ -28,8 +30,9 @@ from .terminal import ENTER, LEAVE, Terminal
 from .tokens import TokenView
 from .width import text_width
 
-COMMAND, INSTRUCT = "COMMAND", "INSTRUCT"
-LABEL = {COMMAND: (">>> ", "... "), INSTRUCT: ("> ", "  ")}
+COMMAND, INSTRUCT, CHAT = "COMMAND", "INSTRUCT", "CHAT"
+NEXT = {COMMAND: INSTRUCT, INSTRUCT: CHAT, CHAT: COMMAND}
+LABEL = {COMMAND: (">>> ", "... "), INSTRUCT: ("> ", "  "), CHAT: ("chat> ", "      ")}
 QUIT_WORDS = ("q", "quit", "exit", "quit()", "exit()")
 PASTE_ON, PASTE_OFF = "\x1b[?2004h", "\x1b[?2004l"
 
@@ -44,7 +47,7 @@ def history_path() -> Optional[str]:
 
 
 def load_history() -> Dict[str, List[str]]:
-    history: Dict[str, List[str]] = {COMMAND: [], INSTRUCT: []}
+    history: Dict[str, List[str]] = {mode: [] for mode in NEXT}
     try:
         with open(history_path() or "", encoding="utf-8") as f:
             saved = json.load(f)
@@ -143,7 +146,9 @@ def loop(session: Session, view: View, mode: str, history: Dict[str, List[str]],
             continue
         if action == SWITCH:
             view.drop(label, more, "")
-            mode = INSTRUCT if mode == COMMAND else COMMAND
+            if mode == CHAT:
+                session.end_chat()
+            mode = NEXT[mode]
             continue
         if not text.strip():
             view.empty(label, more)
@@ -157,8 +162,10 @@ def loop(session: Session, view: View, mode: str, history: Dict[str, List[str]],
             try:
                 if mode == COMMAND:
                     session.execute(text)
-                else:
+                elif mode == INSTRUCT:
                     session.inspect(session.add_prompt(text))
+                else:
+                    session.reply(text)
             except Quit:
                 done.append(True)
             except KeyboardInterrupt:
@@ -256,7 +263,7 @@ class Inline(View):
 
 def banner(model) -> str:
     return (f"witt: {model!r}\n"
-            f'Type "help" for more. ESC switches between COMMAND (>>>) and INSTRUCT (>) mode.')
+            f'Type "help" for more. ESC: the next mode, COMMAND >>>, INSTRUCT >, CHAT chat>.')
 
 
 def run_inline(model, terminal: Terminal, mode: str = COMMAND, vim: bool = False) -> None:
@@ -379,19 +386,25 @@ def run_plain(model, mode: str = COMMAND, stdin=None, width: int = 0) -> None:
         pass
     pending: List[str] = []
     while True:
-        label = LABEL[COMMAND][1 if pending else 0]
-        sys.stdout.write(label)
-        sys.stdout.flush()
+        if not echo:
+            sys.stdout.write(LABEL[COMMAND][1] if pending else LABEL[mode][0])
+            sys.stdout.flush()
         line = stdin.readline()
         if not line:
             break
         line = line.rstrip("\r\n")
-        if echo:
-            print(line)
-        if not pending and (line.startswith("> ") or mode == INSTRUCT):
+        marked = None if pending else next(
+            (m for m in (INSTRUCT, CHAT) if line.startswith(LABEL[m][0])), None)
+        said = None if pending else marked or mode
+        if echo:                                # as it would look typed
+            print("" if marked else LABEL[COMMAND][1] if pending else LABEL[said][0], line, sep="")
+        if said != CHAT and not pending:        # any other line leaves CHAT mode
+            session.end_chat()
+        if said in (INSTRUCT, CHAT):
+            text = line[len(LABEL[said][0]):] if marked else line
             try:
-                if line.strip():
-                    session.inspect(session.add_prompt(line[2:] if line.startswith("> ") else line))
+                if text.strip():
+                    session.reply(text) if said == CHAT else session.inspect(session.add_prompt(text))
             except Exception as exc:
                 print(f"[!] Error processing prompt: {exc}", file=sys.stderr)
             continue

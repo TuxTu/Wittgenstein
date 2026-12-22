@@ -23,10 +23,9 @@ index c097a54..6e6ccbc 100644
  WireProgram(ops, reads, spec)
  WireResult(reads={name: (positions, data)}, probes={name: zero probe})
 diff --git a/docs/guide.md b/docs/guide.md
-index 7bde835..17dc5f5 100644
 --- a/docs/guide.md
 +++ b/docs/guide.md
-@@ -261,6 +261,7 @@ PyTorch's in-place methods, they end in an underscore.
+@@ -329,6 +329,7 @@
  
  ```python
  x.project_out_(directions)                 # remove a subspace (a refusal direction)
@@ -34,9 +33,9 @@ index 7bde835..17dc5f5 100644
  x.clamp_along_(axis, min=tau)              # bound the projection on a direction (activation capping)
  x.add_normed_(v)                           # x + ‖x‖·v̂: injection at the state's own scale
  x.add_lowrank_(A, b, B)                    # x + (x·A + b)·B: a learned low-rank intervention (§5)
-@@ -607,7 +608,7 @@ The rest is `torch`. These are all the names to know.
- | roots | `m.prompt(text or ids)`, `m.prompts([...])`, `m.chat(messages)`; `p.clone()`, `p.generate(n, ...)`, `p.logprob()`, `p.token_ids`, `p.tokens`, `p.text`, `p.version` |
- | addresses | `p[tokens][layers].module`; `witt.GEN`, `witt.ALL`; chat spans `c.user[0]`; `witt.MODULES` |
+@@ -753,7 +754,7 @@
+ | chats | `c.user[i]`, `c.assistant[i]`, `c.system[i]`, `c.messages[i]`: spans of tokens, `span[a:b]`, `span.reasoning`; `c.add_user(text)`, `c.add_assistant(text or generation)`, `c.add_system(text)`, `c.add(message)` |
+ | addresses | `p[tokens][layers].module`; `witt.GEN`, `witt.ALL`; `witt.MODULES` |
  | generations | `g.text`, `g.tokens`, `g.token_ids`, `g[tokens][layers].module`, `g.logprob()` |
 -| edits | PyTorch's in-place operations, and `project_out_`, `clamp_along_`, `add_normed_`, `add_lowrank_`, `set_features_`, `scale_features_`, `route_`, `block_` |
 +| edits | PyTorch's in-place operations, and `project_out_`, `reflect_`, `clamp_along_`, `add_normed_`, `add_lowrank_`, `set_features_`, `scale_features_`, `route_`, `block_` |

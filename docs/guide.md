@@ -190,10 +190,13 @@ store. The rules:
 * **A read keeps exactly what it refers to.** `p[:3][1].resid_post` keeps three
   vectors. There is no read-ahead: a loop over layers runs the prompt once a
   layer, so read them together when you want them all.
-* **A run stops at the last token it is read at.** A hidden state depends on
-  the tokens up to its own and on no later one, so `p[:3][1].resid_post` runs
-  three tokens however long the prompt is. (The whole prompt runs for an
-  attention pattern, for gradients, and while a generation is monitored.)
+* **A run stops at the last token and the deepest layer it is read at.** A
+  hidden state depends on the tokens up to its own and the layers up to its
+  own, so `p[:3][1].resid_post` runs three tokens through the first layers,
+  however long the prompt and however deep the model. (All tokens run for an
+  attention pattern, for gradients, and while a generation is monitored; a
+  serving engine runs every layer for a batch in which something generates,
+  and under tensor parallelism.)
 * **A read computes only what is blank.** After the read above,
   `p[2:4][1].resid_post` finds token 2 kept and asks the model for token 3
   alone. If nothing it refers to is blank, the model does not run.
@@ -358,16 +361,47 @@ in its deterministic mode: `engine_args={"enable_deterministic_inference": True,
 "sampling_backend": "pytorch"}`), so a steered and an unsteered run can share
 their sampling noise.
 
-A generation always produces exactly `max_new_tokens` tokens (default 32);
-`gen.text` stops at the first end-of-sequence token. Its token axis is the
-generated positions whose activations exist (all but the last token, which is
-never fed back), and `gen[:][-1].logits` row i predicts `gen.token_ids[i + 1]`.
+A generation has exactly `max_new_tokens` tokens (default 32); `gen.text` stops
+at the first end-of-sequence token. Its token axis is the generated positions
+whose activations exist (all but the last token, which is never fed back), and
+`gen[:][-1].logits` row i predicts `gen.token_ids[i + 1]`.
 Reading prompt positions next to a generation of the same version costs no
 extra forward. Sampling is greedy at temperature 0; otherwise from the tempered
 distribution, restricted by `top_k` (0: all tokens) and `top_p` (the smallest
 set reaching that probability). `gen.logprob()` scores the sampled tokens
 under the model's own distribution (temperature 1, untruncated), and
 `p.logprob()` the prompt's own tokens, each given the ones before it.
+
+### Where it ends
+
+With `stop=True` the generation itself ends at an end-of-sequence token
+(`m.eos_ids`); with `stop="</think>"`, a token id or a list of them, at these
+too. That token is then its last one:
+
+```python
+gen = p.generate(500, stop=True)        # at most 500 tokens
+gen = p.generate(500, stop="</think>")  # its reasoning alone
+len(gen.token_ids)                      # how many it came to
+```
+
+How many tokens there are is known once it has run, so asking for `len(gen)`, or
+naming one of its positions, runs it. The members of a group
+(`g.generate(500, stop=True)`) run together, and each ends where it ends.
+
+### A token at a time
+
+`p.step()` is the prompt and the token the model says next: a new prompt, which
+has the edits of `p` and what is computed of its tokens. `p` stays as it is.
+
+```python
+q = p.step()                            # one token more; p.step(5): five
+q[-1][20].resid_post += v               # an edit of the new token, before the next one
+q = q.step()
+```
+
+Steps end in the tokens that `p.generate(n)` has. An edit of `witt.GEN` is one of
+each token as it comes. A step runs over the whole prompt, so for many tokens at
+once use `generate`.
 
 ### Continuous thoughts
 
@@ -420,6 +454,18 @@ it in the calling thread and calls back from the thread that receives the
 rows (a callback must not compute: the model is busy). A group is monitored
 as a whole, `witt.monitor(gg, s=gg[:][:][20].resid_post @ u)`, and
 `ev.member` says whose position an event is.
+
+A value may also be a function of the generation. That is how to watch one that
+may stop early, whose positions cannot be named before it has run; and in a group
+it is called with each member's generation, so it can be any expression:
+
+```python
+g = p.generate(500, stop=True)
+mon = witt.monitor(g, score=lambda g: g[:][20].resid_post @ u)      # g[:], g[5:]: to its end
+mon = witt.monitor(gg, size=lambda g: g[:][20].resid_post.norm(dim=-1))
+mon.values["size"]                               # for a group, a list: one value per member
+witt.monitor(g).run(lambda ev: print(ev.piece, end=""))             # no value: the tokens alone
+```
 
 On a serving engine a monitored read leaves the GPU in the forward's one copy
 of captures, and a thread in the engine process writes it to shared memory
@@ -526,6 +572,34 @@ c[c.user[0][-1]][10].resid_post         # its last token
 
 A group read that would be ragged across members is an error, never padding;
 a ragged selection can still be edited (`g[:][:][10].resid_post *= 0.5`).
+
+### A conversation
+
+A chat with one message more is a new chat; the one before stays as it is.
+
+```python
+c = m.chat([{"role": "user", "content": "Is Canberra the capital?"}])
+c[c.user[0]][10].resid_post *= 0.5
+g = c.generate(500, stop=True)          # the answer, up to its end
+c = c.add_assistant(g)                  # or a text: c.add_assistant("Yes.", reasoning_content="...")
+a = c.assistant[-1]                     # the tokens of the answer, without its reasoning
+c[a.reasoning][20].resid_post           # those of its reasoning (a.reasoning is None: there is none)
+c = c.add_user("And of Peru?")          # also add_system(text), add(message)
+```
+
+It has the tokens that `m.chat` gives for the longer list of messages. So where
+the template leaves out the reasoning of earlier answers (Qwen3's does, once a
+user message follows), it is gone from the new chat, and `a.reasoning` of that
+answer is None there; `c` before that still has it.
+
+**Edits stay on their tokens.** The new chat has the edits of the one before,
+each on the tokens it was made on, wherever they are now; an edit of tokens that
+are left out goes with them. `witt.ALL` is every token, so the new ones too.
+`witt.GEN` is what the model generates: the answer that was generated under it,
+and what the new chat generates, not a message you wrote.
+
+**What was computed is kept**: the states of the tokens both chats begin with,
+and those read of a generation that became the answer, are not computed again.
 
 ## 7. Moving less data
 
@@ -654,8 +728,9 @@ the engine in its own names (tensor parallelism: `{"tp_size": 2}` on SGLang,
 
 | option | effect |
 |---|---|
-| `device="cpu"` / `"cuda"` / `"auto"` | the torch backend's device (default: a CUDA device if one can be used, else the CPU; `"auto"` spreads over every GPU) |
-| `dtype=torch.float32` | weights and activations (default: float32 on the CPU, bfloat16 on a GPU). In bfloat16 a value depends slightly on what is batched with it (padding, attention kernels): compute a baseline in the same plan as the variants it is compared with |
+| `device="cpu"` / `"cuda"` / `"mps"` / `"auto"` | the torch backend's device (default: a CUDA device if one can be used, else an Apple GPU, `"mps"`, else the CPU; `"auto"` spreads over every CUDA GPU) |
+| `trust_remote_code=True` | run the Python code a checkpoint brings along for its model, config or tokenizer: only for one you trust. It works if the model is built like the ones witt knows |
+| `dtype=torch.float32` | weights and activations (default: float32 on the CPU, bfloat16 on a GPU, float16 on an Apple GPU before macOS 14). In bfloat16 a value depends slightly on what is batched with it (padding, attention kernels): compute a baseline in the same plan as the variants it is compared with. In a mixture-of-experts model, in any dtype, such a difference may choose another expert where two are rated equally, and what follows then differs by more |
 | `graph_sites={"resid_post": "all"}` | steering adds and reads at these sites decode inside the engine's CUDA graphs: no eager penalty (vLLM: the model is then not torch.compile'd; clean decode ~10% slower) |
 | `release_during_grad=("kv_cache",)` | on one GPU, the engine gives its memory back while gradients are computed (SGLang: the KV cache; vLLM's sleep mode: KV cache and weights) |
 | `grad_device="auto"` | the gradient backend spreads a large model over every visible GPU |
@@ -674,8 +749,9 @@ and `p[tokens][layers].module.edits` those that wrote that activation.)
 |---|---|
 | the type | `witt.ActivationRef`: every depth of `prompt → tokens → layers → module` (`ref.depth`), and every value computed from them |
 | load | `witt.load(path, engine=...)` → model; `m.n_layers`, `m.d_model`, `m.vocab_size`, `m.token(text)`, `m.tokenizer`, `m.spec` |
-| roots | `m.prompt(text or ids)`, `m.prompts([...])`, `m.chat(messages)`; `p.clone()`, `p.generate(n, ...)`, `p.logprob()`, `p.token_ids`, `p.tokens`, `p.text`, `p.version` |
-| addresses | `p[tokens][layers].module`; `witt.GEN`, `witt.ALL`; chat spans `c.user[0]`; `witt.MODULES` |
+| roots | `m.prompt(text or ids)`, `m.prompts([...])`, `m.chat(messages)`; `p.clone()`, `p.step(n)`, `p.generate(n, stop=..., ...)`, `p.logprob()`, `p.token_ids`, `p.tokens`, `p.text`, `p.version` |
+| chats | `c.user[i]`, `c.assistant[i]`, `c.system[i]`, `c.messages[i]`: spans of tokens, `span[a:b]`, `span.reasoning`; `c.add_user(text)`, `c.add_assistant(text or generation)`, `c.add_system(text)`, `c.add(message)` |
+| addresses | `p[tokens][layers].module`; `witt.GEN`, `witt.ALL`; `witt.MODULES` |
 | generations | `g.text`, `g.tokens`, `g.token_ids`, `g[tokens][layers].module`, `g.logprob()` |
 | edits | PyTorch's in-place operations, and `project_out_`, `clamp_along_`, `add_normed_`, `add_lowrank_`, `set_features_`, `scale_features_`, `route_`, `block_` |
 | reductions | PyTorch's (§7), and `x.lens()`, `logits.next_logprob()`, `witt.SAE` |
