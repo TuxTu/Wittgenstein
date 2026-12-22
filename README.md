@@ -102,9 +102,9 @@ Adding an edit, a read reduction, a site, a model family or a serving engine:
 
 ## Install
 
-From a clone of this repository:
-
 ```bash
+git clone https://github.com/TuxTu/Wittgenstein
+cd Wittgenstein
 pip install -e .
 ```
 
@@ -121,7 +121,7 @@ package in an overlay venv. `WITT_SERVING` (`sglang`, the default, or `vllm`)
 picks the image and venv in every script.
 
 ```bash
-cd witt-engine
+cd Wittgenstein
 # 1. The image (13 GB). Keep Apptainer's cache out of $HOME (20 GiB quota).
 export APPTAINER_CACHEDIR=/proj/<project>/users/$USER/.cache/apptainer/cache
 export APPTAINER_TMPDIR=/proj/<project>/users/$USER/.cache/apptainer/tmp
@@ -211,3 +211,5 @@ torch.compile) and the prefix cache off.
   and Qwen3-0.6B (`docs/vllm-integration.md` §6).
 * **Not supported:** speculative decoding; pipeline or data parallelism; a client
   on another host than the engine (programs travel through `/dev/shm`).
+
+The first version of Wittgenstein is kept on the branch `Nostalgia`.

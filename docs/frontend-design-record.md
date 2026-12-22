@@ -396,12 +396,13 @@ interfaces", and from the settled items above.
 
 ## 6b. Brought over from the first version (2026-12-22)
 
-The first version (`TuxTu/Wittgenstein`, `main`) had chats built message by
-message, spans of an answer's reasoning, generations that end at the
-end-of-sequence token, `step()`, CHAT mode and the Apple GPU. The designer:
-"Yes, I want to bring the features over". That chats and `step()` give new
-prompts which keep the edits was said before building; the rest of the rules are
-the builder's choices, each **[built 2026-12-22]**.
+The first version (`TuxTu/Wittgenstein`, the branches `Nostalgia` and, with
+chats, `feature/chat-debug`) had chats built message by message, spans of an
+answer's reasoning, generations that end at the end-of-sequence token, `step()`,
+CHAT mode and the Apple GPU. The designer: "Yes, I want to bring the features
+over". That chats and `step()` give new prompts which keep the edits was said
+before building; the rest of the rules are the builder's choices, each
+**[built 2026-12-22]**.
 
 - **A prompt's tokens never change.** So `p.step()` and `c.add_user(...)` return
   a new prompt, and the one they start from stays as it is, with every
