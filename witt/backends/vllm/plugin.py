@@ -6,33 +6,30 @@ The client starts vLLM with ``worker_extension_cls`` set to ``WorkerExtension``,
 vLLM's own way to add collective-RPC methods to its workers. ``witt_install``
 (one RPC at start) wraps the worker's model runner:
 
-==================================  ===============================================
-wrapped                             role
-==================================  ===============================================
-``GPUModelRunner.execute_model``    a step that schedules a witt request runs
-                                    instrumented; its captures go to host memory
-``GPUModelRunner.prepare_inputs``   the batch layout: ``Runtime.begin_forward``
-``dispatch_cg_and_sync_dp``         ``need_eager``: no CUDA graph for such a step,
-                                    unless all its work is graph-resident
-``set_forward_context``             ``skip_compiled``: run the model's Python forward,
-                                    not its torch.compile'd graph, so hooks run
-==================================  ===============================================
+=========================================  ========================================
+wrapped                                    role
+=========================================  ========================================
+``GPUModelRunner.execute_model``           notes the step's witt requests; after it,
+                                           their captures go to host memory
+``GPUModelRunner.gather_batch_req_state``  the batch layout: ``Runtime.begin_forward``
+``dispatch_cg_and_sync_dp``                a step with work: a decode graph that holds
+                                           it (``graphs.py``), else no CUDA graph
+``GPUModelRunner.prepare_inputs``          the step's input tokens, for live reads
+``set_forward_context``                    ``skip_compiled``, eagerly: run the model's
+                                           Python forward, not its torch.compile'd
+                                           graph, so hooks run
+=========================================  ========================================
 
-Such a step runs the CUDA kernels vLLM runs when it does not compile
-(``EagerKernels``). At the first one, PyTorch hooks go on the module instances
-``witt/core/arch.py`` anchors (``serving/hooks.py``). A step without witt
-requests is untouched: compiled and CUDA-graphed, and the hooks never run (the
-compiled graph was traced before they existed). A request
-is a witt request when its ``SamplingParams.extra_args`` carries its witt id
-(``KEY``).
+A request is a witt request when its ``SamplingParams.extra_args`` carries its
+witt id (``KEY``). A step in which none has something to edit or read is
+untouched: compiled and CUDA-graphed, and witt's hooks never run (the compiled
+forward was traced before they existed). An eager step runs the CUDA kernels
+vLLM runs when it does not compile (``EagerKernels``), and so does the recording
+of a graph with edits and reads. At the first step with a witt request, PyTorch
+hooks go on the module instances ``witt/core/arch.py`` anchors
+(``serving/hooks.py``).
 
-Graph-resident sites (``graph_sites``, ``serving/graph.py``) need the forward
-vLLM captures to contain the hooks: no torch.compile, FULL decode graphs, which
-``witt_install`` captures again once the hooks are in. vLLM picks a step's graph
-before laying out its batch, so the choice is per program: a step whose witt
-requests only add and read at resident sites replays its graph.
-
-``witt_take`` (one RPC after ``generate`` returns) assembles the captures of
+``witt_take`` (one RPC after ``generate`` returns) hands over the captures of
 the call's requests.
 
 The wrapped names are vLLM internals: check them after every vLLM upgrade with
@@ -48,6 +45,7 @@ import torch
 from ...core import arch
 from ..serving.forward import ForwardCtx
 from ..serving.runtime import Runtime
+from . import graphs
 
 log = logging.getLogger("witt.vllm")
 
@@ -57,8 +55,8 @@ KEY = "witt"
 EXTENSION = f"{__name__}.WorkerExtension"
 #: The V2 model runner's module; its two functions below are wrapped there.
 RUNNER_MODULE = "vllm.v1.worker.gpu.model_runner"
-WRAPPED = ("GPUModelRunner.execute_model", "GPUModelRunner.prepare_inputs",
-           "dispatch_cg_and_sync_dp", "set_forward_context")
+WRAPPED = ("GPUModelRunner.execute_model", "GPUModelRunner.gather_batch_req_state",
+           "GPUModelRunner.prepare_inputs", "dispatch_cg_and_sync_dp", "set_forward_context")
 
 
 class VLLMRuntime(Runtime):
@@ -69,9 +67,10 @@ class VLLMRuntime(Runtime):
     def __init__(self) -> None:
         super().__init__()
         self.ids: Dict[str, str] = {}      # vLLM request id -> witt id
+        self.runner = None
+        self.kernels: Optional[EagerKernels] = None
         self.active = False                # the current step schedules a witt request
-        self.eager = False                 # ... and runs eagerly, instrumented
-        self.full_graph = False            # ... or replays a FULL graph with resident work
+        self.eager = False                 # ... with work, and runs eagerly
 
     def find_layers(self, model, hf_config):
         # vLLM's Transformers backend runs transformers' modules on (1, tokens, d).
@@ -91,6 +90,29 @@ class VLLMRuntime(Runtime):
         from vllm.distributed import tensor_model_parallel_all_gather
         return tensor_model_parallel_all_gather(x.contiguous(), dim=-1)
 
+    def agreed(self, ok: bool) -> bool:
+        if self.tp_size == 1:
+            return ok
+        from vllm.distributed import parallel_state as ps
+        failed = torch.tensor([0 if ok else 1])
+        torch.distributed.all_reduce(failed, group=ps.get_tp_group().cpu_group)
+        return int(failed) == 0
+
+    def graph_sizes(self):
+        return graphs.sizes(self.runner.cudagraph_manager)
+
+    def record_graph(self, graph) -> None:
+        graphs.record(self, self.runner, self.kernels, graph)
+
+    def drop_graph(self, graph) -> None:
+        graphs.drop(graph)
+
+    def _lens(self, *args) -> torch.Tensor:
+        if self.eager:
+            return super()._lens(*args)
+        with self.kernels:                         # after a replay: the kernels of an eager step
+            return super()._lens(*args)
+
     def admit(self, so) -> bool:
         """Note this step's new witt requests; True when the step schedules any."""
         for new in so.scheduled_new_reqs:
@@ -102,40 +124,31 @@ class VLLMRuntime(Runtime):
             self.ids.pop(rid, None)
         return bool(self.ids) and any(r in self.ids for r in so.num_scheduled_tokens)
 
-    def begin(self, runner, batch) -> Optional[ForwardCtx]:
-        """InputBatch: request i's tokens are rows query_start_loc[i].. of the
-        forward, at positions num_computed_tokens[i].."""
-        self.attach(runner)
-        n = batch.num_reqs
-        wids = [self.ids.get(r) for r in batch.req_ids[:n]]
-        qsl, nct, nst = batch.query_start_loc_np, batch.num_computed_tokens_np, batch.num_scheduled_tokens
-        ctx = self.begin_forward(wids, [(int(qsl[i]), int(nct[i]), int(nst[i])) for i in range(n)],
-                                 getattr(batch, "input_ids", None))
-        if ctx is not None:
-            for st in ctx.states:
-                if self.eager and not runner.model_config.enforce_eager:
-                    st.eager_forwards += 1         # this step left the compiled, graphed path
-                elif not self.eager and not self.full_graph:
-                    self.graph.bypasses += 1       # resident work, run eagerly (a prefill)
-        return ctx
+    def begin(self, batch) -> Optional[ForwardCtx]:
+        """``batch`` (BatchReqState): the scheduled requests in batch order. Each
+        one's tokens are the next rows of the forward, from its first position
+        not computed yet."""
+        self.attach(self.runner)
+        firsts = self.runner.req_states.num_computed_tokens_np[batch.idx_mapping_np]
+        layout, row = [], 0
+        for first, n in zip(firsts.tolist(), batch.num_scheduled_tokens.tolist()):
+            layout.append((row, first, n))
+            row += n
+        return self.begin_forward([self.ids.get(r) for r in batch.req_ids], layout)
 
-    def resident(self, so) -> bool:
-        """Whether every witt request this step schedules has only graph-resident
-        work (adds and reads at resident sites), wherever its positions fall."""
-        if not self.graph:
-            return False
-        sites = self.graph.sites
-        for rid in so.num_scheduled_tokens:
-            wid = self.ids.get(rid)
-            if wid is None:
-                continue
-            s = self._state(wid)
-            if s.error is not None or any(
-                    site not in sites or any(op.kind != "add" for op in ops) for site, ops in s.ops.items()) \
-                    or any(site not in sites or any(r.sink is not None for r in reads)
-                           for site, reads in s.reads.items()):
-                return False
-        return True
+    def go_eager(self, ctx: ForwardCtx) -> None:
+        self.eager = True
+        self.kernels.__enter__()
+        if not self.runner.model_config.enforce_eager:
+            for st in ctx.states:
+                st.eager_forwards += 1             # this step left the compiled, graphed path
+
+    def finish_step(self) -> Optional[ForwardCtx]:
+        ctx, self.ctx, self.active = self.ctx, None, False
+        if self.eager:
+            self.kernels.__exit__(None, None, None)
+            self.eager = False
+        return ctx
 
 
 RUNTIME = VLLMRuntime()
@@ -167,82 +180,44 @@ def install(runner) -> str:
     if getattr(runner, "_witt", False):
         return "ok"
     _wrap_module(mr)
-    execute_model, prepare_inputs = runner.execute_model, runner.prepare_inputs
-    kernels = EagerKernels(runner.model)
-    problem = _capture_resident_sites(runner)
-    if problem:
-        return problem
+    RUNTIME.runner, RUNTIME.kernels = runner, EagerKernels(runner.model)
+    execute_model, gather, prepare_inputs = (runner.execute_model, runner.gather_batch_req_state,
+                                             runner.prepare_inputs)
 
     def instrumented_execute_model(scheduler_output, *args, **kwargs):
         if kwargs.get("dummy_run") or not RUNTIME.admit(scheduler_output):
             return execute_model(scheduler_output, *args, **kwargs)
-        # vLLM picks this step's CUDA graph before it lays the batch out, so the
-        # choice is made here, from the programs alone: the step keeps its graph
-        # only if every witt request in it does nothing but graph-resident work.
-        RUNTIME.eager = not RUNTIME.resident(scheduler_output)
-        RUNTIME.active, RUNTIME.full_graph = True, False
-        if RUNTIME.eager:
-            kernels.__enter__()
+        RUNTIME.active = True
         try:
             out = execute_model(scheduler_output, *args, **kwargs)
         finally:
-            ctx, RUNTIME.ctx = RUNTIME.ctx, None
-            if RUNTIME.eager:
-                kernels.__exit__(None, None, None)
-            RUNTIME.active = RUNTIME.eager = RUNTIME.full_graph = False
+            ctx = RUNTIME.finish_step()
         if ctx is not None:
-            if ctx.graph:
-                RUNTIME.graph.finish(ctx, RUNTIME.read)
             RUNTIME.end_forward(ctx)
         return out
 
-    def instrumented_prepare_inputs(*args, **kwargs):
-        batch = prepare_inputs(*args, **kwargs)
-        if RUNTIME.active:
+    def instrumented_gather(*args, **kwargs):
+        """The first thing a step does, before it picks a graph: so the choice
+        can follow from the work this very step has."""
+        batch, uniform = gather(*args, **kwargs)
+        if RUNTIME.active and batch is not None:
             try:
-                RUNTIME.ctx = RUNTIME.begin(runner, batch)
-                if RUNTIME.ctx is not None and RUNTIME.full_graph:
-                    RUNTIME.graph.fill(RUNTIME.ctx)   # the replay reads these buffers
+                RUNTIME.ctx = RUNTIME.begin(batch)
             except Exception:  # noqa: BLE001 — never break the engine
                 log.exception("witt: begin_forward failed; running this forward unmodified")
+        return batch, uniform
+
+    def instrumented_prepare_inputs(*args, **kwargs):
+        batch = prepare_inputs(*args, **kwargs)
+        if RUNTIME.ctx is not None:
+            RUNTIME.take_tokens(RUNTIME.ctx, getattr(batch, "input_ids", None))
         return batch
 
     runner.execute_model = instrumented_execute_model
+    runner.gather_batch_req_state = instrumented_gather
     runner.prepare_inputs = instrumented_prepare_inputs
     runner._witt = True
     return "ok"
-
-
-def _capture_resident_sites(runner) -> Optional[str]:
-    """CUDA-graph-resident sites (``WITT_GRAPH_SITES``, ``serving/graph.py``): the
-    hooks must be in the forward vLLM captures, so the model must not be
-    torch.compile'd and its decode graphs must be FULL. vLLM captured them at
-    start, before the hooks existed: capture them again, with the resident
-    sites' kernels in."""
-    import os
-    from vllm.config import CompilationMode
-    from ..serving.graph import ENV_GRAPH_SITES
-    if not os.environ.get(ENV_GRAPH_SITES):
-        return None
-    cc = runner.compilation_config
-    if cc.mode != CompilationMode.NONE or cc.cudagraph_mode.has_piecewise_cudagraphs() \
-            or not cc.cudagraph_mode.has_full_cudagraphs():
-        return ("graph-resident sites need compilation_config={'mode': 0, 'cudagraph_mode': "
-                f"'FULL_DECODE_ONLY'}} (the hooks must be in the captured forward); got mode "
-                f"{cc.mode}, cudagraph_mode {cc.cudagraph_mode}")
-    if runner.cudagraph_manager is None or not runner.cudagraph_manager.needs_capture():
-        return "graph-resident sites: this engine captures no decode CUDA graphs"
-    RUNTIME.prepare_graph(runner, cc.max_cudagraph_capture_size)
-    if not RUNTIME.graph:
-        return None
-    runner.cudagraph_manager.release_graphs()
-    RUNTIME.ctx = RUNTIME.graph.capture_ctx()
-    try:
-        runner.capture_model()
-    finally:
-        RUNTIME.ctx = None
-    log.info("witt: %d CUDA-graph-resident sites captured", len(RUNTIME.graph.sites))
-    return None
 
 
 class EagerKernels:
@@ -258,6 +233,7 @@ class EagerKernels:
         from vllm.model_executor.custom_op import CustomOp
         from vllm.platforms import current_platform
 
+        self.tables = OwnTables(model)
         self.ops: List[Tuple[torch.nn.Module, object]] = []
         self.priorities: List[Tuple[object, List[str]]] = []
         self._saved: List = []
@@ -287,12 +263,41 @@ class EagerKernels:
         self._saved = [(m, m._forward_method) for m, _ in self.ops]
         for m, fast in self.ops:
             m._forward_method = fast
+        self.tables.put()
         return self
 
     def __exit__(self, *exc) -> None:
+        self.tables.take()
         for m, method in self._saved:
             m._forward_method = method
         self._stack.close()
+
+
+class OwnTables:
+    """While a step runs uncompiled: tables of its own for the model's modules.
+
+    Run uncompiled, a module may convert one of its tables (gpt-oss's rotary
+    embedding has it in fp32) to the dtype it meets and keep the copy instead.
+    vLLM's graphs, recorded before, still read the memory of the first, which is
+    free then: wrong tokens, or a crash. So the model gets its tables back after
+    the step, and the next uncompiled step those of the last one, which witt's
+    graphs read."""
+
+    def __init__(self, model) -> None:
+        self.theirs = [(m._buffers, name, table) for m in model.modules()
+                       for name, table in m._buffers.items() if table is not None]
+        self.ours: Dict[int, torch.Tensor] = {}              # index in ``theirs`` -> what a step made of it
+
+    def put(self) -> None:
+        for i, table in self.ours.items():
+            tables, name, _ = self.theirs[i]
+            tables[name] = table
+
+    def take(self) -> None:
+        for i, (tables, name, theirs) in enumerate(self.theirs):
+            if tables.get(name) is not theirs:
+                self.ours[i] = tables[name]
+                tables[name] = theirs
 
 
 def _picks_own_kernel(cls) -> bool:
@@ -315,21 +320,23 @@ def _picks_own_kernel(cls) -> bool:
 
 
 def _wrap_module(mr) -> None:
-    """Steps that schedule a witt request: no CUDA graph, no compiled graph."""
+    """A step with work: a decode graph that holds it, or neither CUDA graph nor
+    compiled forward."""
     if getattr(mr, "_witt", False):
         return
     dispatch, forward_context = mr.dispatch_cg_and_sync_dp, mr.set_forward_context
 
-    def dispatch_cg_and_sync_dp(*args, **kwargs):
-        if RUNTIME.eager:
-            kwargs["need_eager"] = True
-        desc, sync = dispatch(*args, **kwargs)
-        if RUNTIME.active and not RUNTIME.eager:
-            from vllm.config import CUDAGraphMode
-            # FULL: the graph replays, resident deltas from the static buffers.
-            # Otherwise (a prefill) the uncompiled forward runs the hooks.
-            RUNTIME.full_graph = desc.cg_mode == CUDAGraphMode.FULL
-        return desc, sync
+    def dispatch_cg_and_sync_dp(manager, num_reqs, *args, **kwargs):
+        ctx = RUNTIME.ctx
+        desc, sync = dispatch(manager, num_reqs, *args, **kwargs)
+        if ctx is None:
+            return desc, sync
+        if desc in graphs.descriptors(manager).values():       # vLLM would replay a graph here
+            graph = RUNTIME.graph_for(ctx, num_reqs)
+            if graph is not None:
+                return graph.engine.desc, sync
+        RUNTIME.go_eager(ctx)
+        return dispatch(manager, num_reqs, *args, **{**kwargs, "need_eager": True})
 
     def set_forward_context(*args, **kwargs):
         if RUNTIME.eager:

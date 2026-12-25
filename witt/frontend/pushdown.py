@@ -12,6 +12,7 @@ result moves. Nothing new to learn: the torch call is the interface.
     logits.log_softmax(-1)[..., ids]      logprob        chosen tokens' log-probabilities
     logits.softmax(-1)[..., ids]          logprob        ... their probabilities
     h.topk(k),  h.argmax(-1),  h.max(-1)  topk           the largest entries and where they are
+    logits.softmax(-1).topk(k)            top_logprob    the likeliest tokens and their probabilities
     h.lens()                              lens           logits a residual stream would give
     logits.next_logprob()                 next_logprob   log-probability of each next token
     sae.encode(h)[..., ids]               features       chosen SAE features
@@ -168,13 +169,7 @@ def getitem(t: ActivationRef, key) -> Optional[ActivationRef]:
     """``t[key]`` as a reduction on the device, when the key picks constant
     entries of the last axis; None otherwise."""
     if t._group is not None:
-        first = key[0] if type(key) is tuple and key else key
-        if first is Ellipsis:                              # every member, the same trailing index
-            def member(m):
-                out = m[key]
-                return out if type(out) is ActivationRef else None
-            return _each(t, member)
-        return None
+        return None                                        # member by member (``address.group_getitem``)
     red = _of(t)
     if red is None:
         return None
@@ -196,7 +191,8 @@ def _index_select(args, kwargs) -> Optional[ActivationRef]:
     t, dim, index = args
     if type(t) is not ActivationRef or not _last_dim(dim, t) or not _constant(index) or index.dim() != 1:
         return None
-    return getitem(t, (Ellipsis, index))
+    out = t[..., index]
+    return out if type(out) is ActivationRef and out._view is None else None
 
 
 # ---------------------------------------------------------------------------
@@ -248,12 +244,14 @@ def _linear(args, kwargs) -> Optional[ActivationRef]:
 def _top(t, k: int) -> Optional[Tuple[ActivationRef, ActivationRef]]:
     """(values, indices) of the k largest entries of the last axis."""
     red = _of(t)
-    if red is None or red.post is not None:
+    if red is None or red.post not in (None, "softmax", "log_softmax"):
         return None
-    r = _read(red, Transform.topk(k), torch.float32)
+    r = _read(red, (Transform.topk if red.post is None else Transform.top_logprob)(k), torch.float32)
     lead, model, keep = red.loc.lead, red.loc.root._model, (red.loc.root,)
     values = ActivationRef._new(model, ir.Apply(_topk_values, (r._node, k)),
-                         meta(lead + (k,), red.dtype or t.dtype), keep)
+                         meta(lead + (k,), torch.float32 if red.post else red.dtype or t.dtype), keep)
+    if red.post == "softmax":
+        values = values.exp()
     indices = ActivationRef._new(model, ir.Apply(_topk_indices, (r._node, k)),
                           meta(lead + (k,), torch.int64), keep)
     return values, indices

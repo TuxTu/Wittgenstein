@@ -77,18 +77,21 @@ answer that points at a different but correct line of code is right.
    and the place's `Location.read` uses that version. After `h += v`, yes:
    `address.edit` writes the patch and
    `advance` moves `h` (and every view in its family) to the root's newest
-   version. An edit made through another handle never moves `h` (only an
-   in-place change through `h` that reads it catches up first, `_catch_up`).
+   version. An edit made through another handle never moves `h`. (An in-place
+   change through `h` that needs the numbers there, `h.clamp_(...)`, reads the
+   prompt as it is now all the same, as of memory: `address.current`.)
 3. `t = p[1][2]`; `x = t.__getattr__("resid_post")` (`address.module` →
    `t._bind` → `bind_next` → `place`: a ref of depth 3, with a `Location` in
-   `_loc`); `x.__iadd__(v)` (`add_` → `_apply_inplace` → `_edit("add")` →
-   `address.edit`: one patch, `x` advanced, returns `x`);
+   `_loc`); `x.__iadd__(v)` (`add_` → `_apply_inplace` → `inplace.change` →
+   `address.write`: one patch, `x` advanced, returns `x`);
    `t.__setattr__("resid_post", x)` → `address.assign(address.module(t,
-   "resid_post"), x)`, where `is_current(x, place)` sees the same place at
-   the root's current version: assigning a place its own current value changes
-   nothing, so nothing more is recorded. Without that test it would also record
-   `set(x)`. (No flag is needed: a ref read *before* later edits is not
-   current, and assigning it really is a set.)
+   "resid_post"), x)`, where `handed_back(x, place)` sees the same place, just
+   changed in place through `x` (`x._wrote` is the prompt's version now): this
+   is the assignment Python adds to every `+=`, and the edit is already made.
+   Without that test the line would also record `set(x)`. The place alone does
+   not decide it: `p[1][2].resid_post = p[1][2].resid_post`, with no in-place
+   operation before it, is a set like any other. It holds what is there, also
+   when a lower layer is edited later.
 4. `torch.tensor(h)` and `torch.as_tensor(h)` ask `h.__dlpack_device__()` and
    then `h.__dlpack__()`; `np.asarray(h)` calls `h.__array__()`. `h` is not a
    `torch.Tensor`, so these constructors see an arbitrary object and look for
@@ -110,6 +113,11 @@ answer that points at a different but correct line of code is right.
 5. The last token is sampled from the logits at position P + n − 2 and never
    fed back, so no forward computes position P + n − 1. Positions with
    activations: P … P + n − 2, that is n − 1 of them.
+
+`words.find` works on characters because the same words are other tokens in
+another place: "Paris" at the start of a text, " Paris" after a space, and in
+"(Paris)" perhaps one token with a bracket. A search among token ids would miss
+those, and could not say which token a part of a word is in.
 
 ## A03
 
@@ -145,14 +153,15 @@ answer that points at a different but correct line of code is right.
    `v0..v0 + (hi − lo)`.
 3. Bytes: n× less to serialize, store and upload. Kernel work: a `(d,)` row is
    broadcast by the slice kernel, and no `(n, d)` value is materialized. It
-   also makes graph-resident edits possible, and lets requests share a value:
+   also lets a recorded graph hold one vector per request whatever the
+   prompt's length, and lets requests share a value:
    `_split` returns views of the patch's value (no copy), so one steering
    vector patched into a thousand prompts reaches the wire as one tensor and
    `packing` stores it once.
 4. When the engine retracts or preempts a running request under memory
    pressure and recomputes its prefix later; and in the executor, when a kept
    sample is run again as a prefill for a monitor (the store then keeps the
-   row it already had, `Store._add`).
+   row it already had, `Store.fill`).
 5. Ops before reads lets you read an edit's own effect at the site: set a
    stream and read it back exactly, clamp SAE features and read them, ablate a
    head and read `attn_z`. Reads first would make a site's edits invisible
@@ -198,10 +207,11 @@ Part 2 (one write for the same value):
    the whole row, then a subtraction) lose more. fp32 arithmetic with one rounding at the end is
    accurate, and it is the same on every backend.
 2. The engine's fused kernel computes `S = c + r` in fp32. For `set`, `S` must
-   equal the target exactly, which `c = target, r = 0` gives. For `scale`,
-   `s·S = s·c + s·r`. Every other edit adds a change Δ computed from `c + r`,
-   which can go entirely into `c`, leaving the engine's residual buffer as is
-   (the fused path keeps working).
+   equal the target exactly, which `c = target, r = 0` gives (a `put` does that
+   at the features it names, and leaves both parts of the others alone). For
+   `scale` and `mul`, `s·S = s·c + s·r`. Every other edit adds a change Δ
+   computed from `c + r`, which can go entirely into `c`, leaving the engine's
+   residual buffer as is (the fused path keeps working).
 3. "Dependent": the change depends on the activation edited, `x' = x +
    delta(kind, x, matrix)`. The kernels call `edits.delta` generically
    (`_plus_delta`). One packed fp32 matrix per op means one uploaded tensor,
@@ -232,7 +242,8 @@ Part 2 (one write for the same value):
    (`Forward.deferred`) and scores them in `collect` once the token is sampled.
    A live read leaves at the end of the forward, before the token at p + 1 is
    sampled, so `validate` refuses it.
-5. One per site per forward. Reads with the same slice and an equal
+5. One per site per forward, and for a few rows a site, one for several sites
+   (`Runtime._take`). Reads with the same slice and an equal
    `DeviceTransform` form one `ReadGroup`: one gather and one transform over
    all their rows. "Equal" compares device arguments by identity: `_upload`
    gives equal *integer* index tensors one device tensor (it compares their
@@ -283,8 +294,8 @@ Part 2 (one write for the same value):
 2. The model computes `r + c`. To make it `op(r + c)`, the component must be
    `c' = op(r + c) − r`. For `add`, `op(S) = S + v`, so `c' = c + v = op(c)`.
    Only `add` agrees: its change does not depend on the activation, so adding it
-   to the component or to the stream is the same. `scale` does not
-   (`s·c ≠ s·(r + c) − r`), nor `set`, nor any dependent edit.
+   to the component or to the stream is the same. `scale` and `mul` do not
+   (`s·c ≠ s·(r + c) − r`), nor `set` and `put`, nor any dependent edit.
 3. Prefill segment [s, e) of width W: row `b·W + pad_b + p − s` (W = T, s = 0
    unsegmented). Decode step: row b, the request's one new position.
 4. Sampling is discrete (no gradient), and keeping every step's graph would
@@ -326,14 +337,17 @@ Part 2 (one write for the same value):
 2. Building a device tensor from host data in the forward means a host-to-device
    copy from pageable memory. The CPU waits for it, so the engine loses its
    CPU/GPU overlap (and graph replay with it). The first monitor did that once
-   per forward and cost 1.94× on graph-resident decode.
-3. Per op group: site, rank, kind, slice, scale, matrix id, then each item's
-   row range, value id, value start and state id. Per read group: state id,
-   name and row ranges. The device half needs rows and value rows only; in
-   steady decode, rows stay put while positions advance. Positions are kept
-   on the side for assembling results.
+   per forward and cost 1.94× on decoding in a recorded graph.
+3. A request that comes, goes or fails, and one that gets to a position where an
+   edit or a read of its begins or ends (with a value for every token, that is
+   every step): only positions tell when. Until then each request has the same
+   row of the batch and the same work there, so the index and value tensors on
+   the device hold, whatever the number of edits and reads. The positions a step
+   was at are noted next to its rows, for the results.
 4. One `index_select` over both requests' rows, one projection matmul, and a
-   share of the forward's single device-to-host copy per (dtype, width).
+   share of the forward's single device-to-host copy per (dtype, width). At
+   every layer: a gather at each, and still one matmul (their rows wait for each
+   other, until there are `TOGETHER`) and the one copy.
 5. Retraction (SGLang, under KV-cache pressure) or preemption (vLLM): the
    request is recomputed from its prefix later.
 
@@ -350,9 +364,13 @@ Part 2 (one write for the same value):
 3. The compiler and front end: `computed_limit`, a replay's length (`Prompt.__len__`
    with `extends`), a generation's token axis and shapes, and `_check_computed`.
    All are known before anything runs.
-4. Bitwise, nothing (only the instrumented rows are edited). In speed, the
-   whole forward runs eager instead of replaying a CUDA graph, plus hook
-   overhead, so the 63 decode at eager speed for that step.
+4. In their values, nothing: only the instrumented request's entries are
+   edited. (Bitwise equal in an eager step or in the same graph; between a
+   compiled step and witt's graph other kernels run, which bf16 can round
+   differently.) In speed, an eager step runs at eager speed for all 64: up to
+   5-6× the time of a compiled step on a small model with a large batch. Only
+   the first few steps of a kind are eager. In the recorded graph the edit is one more
+   small kernel per place, a few percent, and it is the same for all 64.
 5. The engine already computes log-probabilities on the device for sampling,
    from the same edited hidden states, and returns one number per token
    instead of a vocabulary row. "Exact" needs care: the number must be the
@@ -387,7 +405,7 @@ scheduler, which then sends SIGQUIT to the process that started the engine.
 2. Retraction or preemption recompute positions of a running request.
    Replaying a kept sample as a prefill is a separate run, so it does not
    count here.
-3. The client's `LiveReader` thread runs `_deliver`, and the engine runs in
+3. The client's `Arrivals` thread runs `_deliver`, and the engine runs in
    its own processes. A slow callback slows only that thread: event files
    queue in the store. The engine never waits, but `execute` returns only
    after every row was delivered.
@@ -397,7 +415,7 @@ scheduler, which then sends SIGQUIT to the process that started the engine.
    the host. (b) Writing ~128 small safetensors entries per forward in the
    scheduler process would be Python time under the GIL that the scheduler
    needs. Instead, a background thread writes a few raw tensors per file. (The
-   first version did both: graph-resident decode ran at 1.94× the time.)
+   first version did both: decoding in a recorded graph took 1.94× the time.)
 5. Decoding all the tokens every step is quadratic. The model may spell the
    text in more tokens than `encode(text)` gives (merges across the boundary, a
    leading space, or one character per token), so no token count derived from

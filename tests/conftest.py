@@ -51,7 +51,7 @@ def oracle(model_name):
     """The oracle in float32: ground truth for every cross-backend comparison.
     It holds the GPU for the rest of the session: on a 10 GB slice with a real
     checkpoint, an engine started after it may not fit, which is why the
-    oracle-heavy engine suite (test_serving.py) sorts after test_graph_resident.py."""
+    oracle-heavy engine suite (test_serving.py) sorts after test_engine_graphs.py."""
     from witt.backends.reference import ReferenceBackend
     backend = ReferenceBackend(model_name, dtype=torch.float32, device=ORACLE_DEVICE)
     yield backend
@@ -155,6 +155,24 @@ def random_sae(d: int, g: torch.Generator, width: int = 64):
                b_dec=torch.randn(d, generator=g) * 0.1)
 
 
+def arrivals(store=None, requests=(), on_rows=None):
+    """A serving engine's client that waits for these requests ({witt id: BackendRequest})."""
+    from witt.backends.serving.client import Arrivals, Prepared
+    asked = dict(requests)
+    return Arrivals(store, Prepared(list(asked.values()), "", {k: r.program for k, r in asked.items()},
+                                    list(asked), [[] for _ in asked], False), on_rows)
+
+
+def taken(manifests, back=None) -> dict:
+    """{witt id: {read name: (positions, rows)}} of requests a runtime finished,
+    as a serving engine's client takes them."""
+    from witt.backends.serving.store import Store
+    if back is None:
+        roots = {Path(m["path"]).parents[1] for m in manifests if m.get("path")}
+        back = arrivals(*map(Store, roots))
+    return {m["rid"]: back.result(m, [], {}).result.reads for m in manifests}
+
+
 def fp32_close(a: torch.Tensor, b: torch.Tensor, tol: float = 1e-4) -> bool:
     """Two fp32 implementations agree: max |a - b| within tol of b's scale. Real
     models carry activations in the hundreds, where an elementwise absolute
@@ -200,3 +218,17 @@ def fm(model_name, torch32):
     """A frontend model on the shared fp32 torch backend."""
     import witt
     return witt.load(model_name, engine=torch32, dtype=torch.float32, device=ORACLE_DEVICE)
+
+
+@pytest.fixture()
+def calls(fm):
+    """Backend calls made during the test."""
+    made, real = [], fm.executor.forward.execute
+
+    def counting(reqs, **kw):
+        made.append(len(reqs))
+        return real(reqs, **kw)
+
+    fm.executor.forward.execute = counting
+    yield made
+    fm.executor.forward.execute = real

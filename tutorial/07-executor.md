@@ -21,7 +21,7 @@ pays off: what was computed once is not computed again.
 3. `witt/store.py`, top docstring, then: `Capture`, `_lacks`, `_select`,
    `Table`, `Store.blank`, `fill`, `read`, `copy` / `drop`, `evict`. Then
    `Filing` in `witt/sheet.py`: `adopt` / `forget` / `copy` (whose an entry is),
-   `label` and `parts` (a read split by where its entries are filed).
+   `_filed` and `_labels` (a read split by where its entries are filed).
 4. `witt/execute.py`, top docstring, then: `LiveReads`, `Outcome`
    (`gradients`: how a probe becomes a gradient), `Executor.evaluate` (why is
    the garbage collector paused?), `_evaluate`, `_blank`, `_run_stage`,
@@ -74,15 +74,17 @@ python3 tutorial/assign.py start A07
 
 blanks `_select`, `_lacks`, `Store.evict` and `evaluate_value`. Notes:
 
-* `_select(capture, positions, what)`: the capture's rows at those positions,
-  in the order asked. A request for exactly the captured range returns the
-  capture's own tensor (no copy). Missing positions are a `CompileError` that
-  names them.
+* `_select(capture, positions, what, layers=None)`: the capture's rows at those
+  positions, in the order asked. A request for exactly the captured range
+  returns the capture's own tensor (no copy). Missing positions are a
+  `CompileError` that names them. A capture of several layers is (layers, tokens,
+  width); `layers` names which of them, as numbers of its first axis.
 * `_lacks(capture, positions)`: the positions the capture has no row for, as
   `Positions` (a range when they are one), or None when it has them all. This
   is what a run is then asked to return: nothing that is kept is asked again.
-* `Store.evict`: least recently used first, while over the limit, never the
-  last one; samples (`output_ids`, `fed`) are never dropped.
+* `Store.evict`: least recently used first (`_used`), while over the limit, never
+  the last one. What one read returned goes at once, whichever tables point into
+  it (`_remove`).
 * `evaluate_value`: each node once per stage (`memo`); with `detach=True`,
   one detached tensor per node, shared by every program of the stage. No
   recursion: a value accumulated in a loop (`total = total + x`) is as deep

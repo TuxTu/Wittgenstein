@@ -15,9 +15,9 @@ target                                                 role
 ``ModelRunner.forward``                                open/close the per-forward context
 ``StageBoundary.prepare``                              resid_pre/mid/post, attn_out, mlp_out
 ``layer_boundary.residual.batch.final_norm``           last layer's mlp_out/resid_post, final_norm
-``DecodeCudaGraphRunner.can_run_graph``                keep graphs for graph-resident programs, else eager
-``DecodeCudaGraphRunner.capture``                      record graph-resident sites' static-buffer kernels
-``PrefillCudaGraphRunner.can_run_graph``               send instrumented prefill to the eager path
+``DecodeCudaGraphRunner.can_run_graph``                a step with work: a graph that holds it, else eager
+``DecodeCudaGraphRunner._resolve_lora_variant``        name that graph, for the replay (``graphs.py``)
+``PrefillCudaGraphRunner.can_run_graph``               a prefill with work runs eagerly
 ``SchedulerOutputStreamer.build_additional_...``       return captures in ``meta_info["witt"]``
 ``SchedulerOutputStreamer.is_request_level_...``       emit them once, at finish
 =====================================================  ==========================================
@@ -26,8 +26,10 @@ and, when a model is first instrumented, PyTorch hooks on the module instances
 ``witt/core/arch.py`` anchors (``serving/hooks.py``): attn_z, router_logits,
 mlp_act everywhere, and the residual stream of models without stage boundaries.
 
-An instrumented request's SGLang ``rid`` is its witt id. Every hook's fast path
-for an uninstrumented forward is one attribute read (``RUNTIME.ctx``): the
+An instrumented request's SGLang ``rid`` is its witt id. A forward in which it
+has nothing to edit or read is not instrumented: SGLang runs it as its own.
+Every hook's fast path for such a forward is one attribute read
+(``RUNTIME.ctx``): the
 scheduler runs forwards on one thread (overlap scheduling uses CUDA streams, not
 threads), so a plain attribute is correct — and, unlike a ContextVar, safe for
 graph capture to trace.
@@ -45,7 +47,7 @@ from ..serving import hooks
 from ..serving.forward import ForwardCtx
 from ..serving.runtime import Runtime
 from ..serving.store import is_witt_rid
-from . import RESULT_KEY
+from . import RESULT_KEY, graphs
 
 log = logging.getLogger("witt.sglang")
 
@@ -53,6 +55,11 @@ log = logging.getLogger("witt.sglang")
 class SGLangRuntime(Runtime):
     engine = "SGLang"
     layouts = arch.SGL
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.decoder = None                      # SGLang's decode runner, once a step asked it
+        self.replay: Optional[graphs.Replay] = None     # it, set up for this forward's graph
 
     def find_layers(self, model, hf_config):
         """Models built on stage boundaries: their decoder layers carry
@@ -98,6 +105,23 @@ class SGLangRuntime(Runtime):
         from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
         return tensor_model_parallel_all_gather(x.contiguous(), dim=-1)
 
+    def agreed(self, ok: bool) -> bool:
+        if self.tp_size == 1:
+            return ok
+        from sglang.srt.distributed.parallel_state import get_tp_group
+        failed = torch.tensor([0 if ok else 1])
+        torch.distributed.all_reduce(failed, group=get_tp_group().cpu_group)
+        return int(failed) == 0
+
+    def graph_sizes(self):
+        return graphs.sizes(self.decoder)
+
+    def record_graph(self, graph) -> None:
+        graphs.record(self, self.decoder, graph)
+
+    def drop_graph(self, graph) -> None:
+        graphs.drop(graph)
+
     def begin(self, runner, fb) -> Optional[ForwardCtx]:
         rids = getattr(fb, "rids", None)
         if not rids or not any(is_witt_rid(r) for r in rids):
@@ -109,7 +133,10 @@ class SGLangRuntime(Runtime):
         except Exception as e:  # noqa: BLE001
             self.fail(wids, f"unsupported forward mode: {e}")
             return None
-        return self.begin_forward(wids, layout, getattr(fb, "input_ids", None))
+        ctx = self.begin_forward(wids, layout)
+        if ctx is not None:
+            self.take_tokens(ctx, getattr(fb, "input_ids", None))
+        return ctx
 
 
 RUNTIME = SGLangRuntime()
@@ -134,14 +161,14 @@ def _model_runner_forward(orig, self, forward_batch, *args, **kwargs):
         out = orig(self, forward_batch, *args, **kwargs)
     finally:
         RUNTIME.ctx = None
-    if ctx.graph:
-        RUNTIME.graph.finish(ctx, RUNTIME.read)
+        if RUNTIME.replay is not None:
+            RUNTIME.replay.close()
+            RUNTIME.replay = None
     RUNTIME.end_forward(ctx)
     return out
 
 
-def _bypass(ctx) -> bool:
-    RUNTIME.graph.bypasses += 1
+def _eager(ctx) -> bool:
     for st in ctx.states:
         st.eager_forwards += 1
     return False
@@ -150,36 +177,31 @@ def _bypass(ctx) -> bool:
 def _prefill_graph_gate(orig, self, forward_batch, *args, **kwargs):
     ctx = RUNTIME.ctx
     if ctx is not None:
-        return _bypass(ctx)
+        return _eager(ctx)
     return orig(self, forward_batch, *args, **kwargs)
 
 
 def _decode_graph_gate(orig, self, forward_batch, *args, **kwargs):
-    """Instrumented decode keeps its CUDA graph when every edit is an add and every
-    read is at a graph-resident site: the deltas are written into the captured
-    static buffers here, just before SGLang replays."""
+    """May this decode step replay a CUDA graph? With work, one that holds it,
+    recorded here if its kind of step keeps coming, and filled with its values."""
     ctx = RUNTIME.ctx
     if ctx is None:
         return orig(self, forward_batch, *args, **kwargs)
-    if RUNTIME.graph.compatible(ctx) and orig(self, forward_batch, *args, **kwargs):
-        RUNTIME.graph.fill(ctx)
-        return True
-    return _bypass(ctx)
+    if not orig(self, forward_batch, *args, **kwargs):
+        return _eager(ctx)
+    RUNTIME.decoder = self
+    graph = RUNTIME.graph_for(ctx, forward_batch.batch_size)
+    if graph is None:
+        return _eager(ctx)
+    RUNTIME.replay = graphs.Replay(self, graph)
+    return True
 
 
-def _decode_capture(orig, self, *args, **kwargs):
-    """SGLang captures its decode graphs: resident sites record their kernels,
-    through the same hooks as an eager forward (``ResidentSites.capture_ctx``)."""
-    try:
-        RUNTIME.prepare_graph(self.model_runner, self.max_bs)
-    except Exception:  # noqa: BLE001
-        log.exception("witt: preparing graph-resident sites failed; decode edits stay eager")
-        RUNTIME.graph.sites = {}
-    RUNTIME.ctx = RUNTIME.graph.capture_ctx() if RUNTIME.graph else None
-    try:
-        return orig(self, *args, **kwargs)
-    finally:
-        RUNTIME.ctx = None
+def _graph_variant(orig, self, *args, **kwargs):
+    ctx = RUNTIME.ctx
+    if ctx is not None and ctx.graph is not None:
+        return ctx.graph.engine.label
+    return orig(self, *args, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -296,8 +318,8 @@ def _layout(fb) -> List[Tuple[int, int, int]]:
     if mode.is_idle():
         return [(0, 0, 0)] * len(fb.rids)
     if mode.is_decode():
-        seq = fb.seq_lens_cpu if fb.seq_lens_cpu is not None else fb.seq_lens.cpu()
-        return [(i, int(seq[i]) - 1, 1) for i in range(len(fb.rids))]
+        seq = fb.seq_lens_cpu if fb.seq_lens_cpu is not None else fb.seq_lens
+        return [(i, n - 1, 1) for i, (n, _) in enumerate(zip(seq.tolist(), fb.rids))]
     if mode.is_target_verify() or getattr(mode, "is_draft_extend", lambda: False)():
         raise RuntimeError("speculative decoding is not supported")
     if mode.is_extend():
@@ -349,7 +371,7 @@ HOOKS = {
     "sglang.srt.model_executor.runner.decode_cuda_graph_runner."
     "DecodeCudaGraphRunner.can_run_graph": _decode_graph_gate,
     "sglang.srt.model_executor.runner.decode_cuda_graph_runner."
-    "DecodeCudaGraphRunner.capture": _decode_capture,
+    "DecodeCudaGraphRunner._resolve_lora_variant": _graph_variant,
     "sglang.srt.model_executor.runner.prefill_cuda_graph_runner."
     "PrefillCudaGraphRunner.can_run_graph": _prefill_graph_gate,
     "sglang.srt.managers.scheduler_components.output_streamer."

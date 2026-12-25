@@ -19,9 +19,9 @@ What each kind of op does is defined once, in ``witt.edits``.
 from __future__ import annotations
 
 from bisect import bisect_left
-from dataclasses import dataclass, field
-from functools import cached_property
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass, field, replace
+from functools import cached_property, lru_cache
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 
@@ -31,7 +31,7 @@ from .core.sites import CANONICAL_MODULES, ModelSpec, check_site, cols_problem
 from .packing import pack, unpack
 from .transforms import Transform
 
-FORMAT_VERSION = 6
+FORMAT_VERSION = 7
 
 #: Under this name, live rows carry the input token at each of their positions.
 TOKENS = "__tokens__"
@@ -132,6 +132,16 @@ class Positions:
         order = sorted(range(len(items)), key=items.__getitem__)
         return [items[i] for i in order], order
 
+    @cached_property
+    def ascending(self) -> "Positions":
+        """The same positions as a run returns them: in order, as a range when they are one."""
+        if not self.is_explicit:
+            return self if self.count != 0 else Positions.range(0, 0)
+        items = self._sorted[0]
+        if items[-1] - items[0] + 1 == len(items):
+            return Positions.range(items[0], items[-1] + 1)
+        return self if items == self.items.tolist() else Positions.list(items)
+
     def segments(self, pos0: int, n: int) -> List[Tuple[int, int, int]]:
         """The part of this spec inside the absolute window ``[pos0, pos0 + n)``, as
         runs ``(lo, hi, v0)``: rows [lo, hi) relative to pos0 (rows of the request's
@@ -151,6 +161,21 @@ class Positions:
             else:
                 out.append((lo, lo + 1, v))
         return out
+
+    def same_until(self, pos: int) -> int:
+        """The first position after ``pos`` that is in this spec if ``pos`` is not,
+        or not in it if ``pos`` is (``FAR``: there is none)."""
+        if not self.is_explicit:
+            return next((edge for span in self.spans() for edge in span if edge > pos), FAR)
+        items = self._sorted[0]
+        i = bisect_left(items, pos)
+        if i == len(items):
+            return FAR
+        if items[i] != pos:
+            return items[i]
+        while i + 1 < len(items) and items[i + 1] == items[i] + 1:
+            i += 1
+        return items[i] + 1
 
     def window(self, pos0: int, n: int) -> Tuple[torch.Tensor, torch.Tensor]:
         """``segments`` as index tensors: (row offsets relative to pos0, value rows),
@@ -187,14 +212,15 @@ def computed_limit(prompt_len: int, max_new_tokens: int) -> int:
 
 
 def keep_latest(positions: torch.Tensor, rows: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Rows in ascending position order; where a position repeats, the last row
-    given for it (the latest capture of a recomputed position)."""
+    """Rows (positions, width), or of several layers (layers, positions, width),
+    in ascending position order; where a position repeats, the last row given
+    for it (the latest capture of a recomputed position)."""
     order = torch.sort(positions, stable=True).indices
     p = positions[order]
     last = torch.ones(p.numel(), dtype=torch.bool)
     last[:-1] = p[1:] != p[:-1]
     order = order[last]
-    return positions[order], rows[order]
+    return positions[order], rows.index_select(max(rows.dim() - 2, 0), order)
 
 
 def ranges_index(ranges: List[Tuple[int, int]]) -> torch.Tensor:
@@ -218,7 +244,7 @@ Cols = Optional[Tuple[int, int]]
 class WireOp:
     """One write at one site: ``kind`` is one of ``witt.edits.KINDS``.
 
-    value:   set/add: (n, d) aligned with positions, or (d,) broadcast;
+    value:   set/put/add/mul: (n, d) aligned with positions, or (d,) broadcast;
              dependent edits: their packed matrix (``witt.edits``);
              block: a (heads, keys) mask
     scale:   the factor of ``scale``
@@ -257,7 +283,10 @@ class WireOp:
 
 @dataclass
 class WireRead:
-    """One capture at one site, returned under ``name``.
+    """One capture at one site, returned under ``name``: a row for each position.
+    Or the same at several layers (``layer`` is a tuple), returned as one tensor
+    with the layers in front: (layers, positions, width). So a read of every
+    layer is one read, whatever carries it. A gradient read has one layer.
 
     cols, then transform (``witt.transforms``), apply on the device. grad asks
     for d(downstream)/d(site rows): a backend that supports it inserts a zero
@@ -267,13 +296,17 @@ class WireRead:
     """
 
     name: str
-    layer: int
+    layer: Union[int, Tuple[int, ...]]
     module: str
     positions: Positions
     cols: Cols = None
     transform: Optional[Transform] = None
     grad: bool = False
     live: bool = False
+
+    @property
+    def layers(self) -> Tuple[int, ...]:
+        return (self.layer,) if isinstance(self.layer, int) else self.layer
 
     def to_payload(self) -> Dict[str, Any]:
         return {
@@ -287,7 +320,7 @@ class WireRead:
     @classmethod
     def from_payload(cls, d: Dict[str, Any]) -> "WireRead":
         return cls(
-            name=d["name"], layer=d["layer"], module=d["module"],
+            name=d["name"], layer=d["layer"] if isinstance(d["layer"], int) else tuple(d["layer"]), module=d["module"],
             positions=Positions.from_payload(d["positions"]),
             cols=tuple(d["cols"]) if d["cols"] is not None else None,
             transform=Transform.from_payload(d.get("transform")),
@@ -333,12 +366,35 @@ class WireProgram:
         return cls.from_payload(unpack(data))
 
     def sites(self):
-        return {(o.layer, o.module) for o in self.ops} | {(r.layer, r.module) for r in self.reads}
+        return {(o.layer, o.module) for o in self.ops} | {(l, r.module) for r in self.reads for l in r.layers}
+
+    def by_layer(self) -> "WireProgram":
+        """The same with every read of one layer, for a backend that takes them
+        singly (``together``: what they return, as this program's reads)."""
+        if all(isinstance(r.layer, int) for r in self.reads):
+            return self
+        return replace(self, reads=[one for r in self.reads for one in (
+            [r] if isinstance(r.layer, int) else [replace(r, name=_at(r.name, l), layer=l) for l in r.layer])])
+
+    def together(self, reads: Dict[str, Tuple[torch.Tensor, torch.Tensor]]) -> Dict[str, Tuple[torch.Tensor, torch.Tensor]]:
+        """What the reads of ``by_layer`` returned, all of it or one forward's
+        share, as the reads of this program return it."""
+        out = dict(reads)
+        for r in self.reads:
+            if not isinstance(r.layer, int) and _at(r.name, r.layer[0]) in out:
+                parts = [out.pop(_at(r.name, l)) for l in r.layer]
+                out[r.name] = (parts[0][0], torch.stack([rows for _, rows in parts]))
+        return out
+
+
+def _at(name: str, layer: int) -> str:
+    return f"{name}[{layer}]"
 
 
 @dataclass
 class WireResult:
-    """What came back for one request. Rows of ``data`` align with ``positions``.
+    """What came back for one request: (positions, rows) of each read. A row for
+    each position; of a read of several layers, (layers, positions, width).
     ``probes`` holds, for each grad read, the zero tensor inserted at its rows:
     the gradient of anything downstream w.r.t. it is the gradient w.r.t. the site."""
 
@@ -361,7 +417,7 @@ class WireResult:
 def validate(program: WireProgram, spec: ModelSpec) -> None:
     names = set()
     for r in program.reads:
-        _check_site(spec, r.layer, r.module, r.cols)
+        _check_sites(spec, r.layers, r.module, r.cols)
         if r.transform is not None:
             width = spec.width(r.module, r.cols)
             reason = r.transform.site_problem(r.module, r.cols) or (
@@ -372,11 +428,13 @@ def validate(program: WireProgram, spec: ModelSpec) -> None:
             raise WireError(f"read {r.name!r}: a live read is delivered as its forward computes "
                             "it: no gradient, and no next-token log-probability (that token is "
                             "sampled after the forward)")
+        if r.grad and not isinstance(r.layer, int):
+            raise WireError(f"read {r.name!r}: a gradient read has one layer")
         if r.name in names or r.name == TOKENS:
             raise WireError(f"duplicate or reserved read name {r.name!r}")
         names.add(r.name)
     for o in program.ops:
-        _check_site(spec, o.layer, o.module, o.cols)
+        _check_sites(spec, (o.layer,), o.module, o.cols)
         problem = _op_problem(o, spec)
         if problem:
             raise WireError(f"{o.kind} at {o.module}[{o.layer}]: {problem}")
@@ -399,10 +457,14 @@ def _op_problem(o: WireOp, spec: ModelSpec) -> Optional[str]:
         count=o.positions.count)
 
 
-def _check_site(spec: ModelSpec, layer: int, module: str, cols) -> None:
+@lru_cache(maxsize=4096)
+def _check_sites(spec: ModelSpec, layers: Tuple[int, ...], module: str, cols: Cols) -> None:
     if module not in CANONICAL_MODULES:
         raise WireError(f"non-canonical module {module!r} on the wire (compiler bug)")
-    check_site(spec, layer, module)
+    if not layers or len(set(layers)) != len(layers):
+        raise WireError(f"{module} at layers {list(layers)}: name each layer once, and at least one")
+    for layer in layers:
+        check_site(spec, layer, module)
     problem = cols_problem(spec, module, cols)
     if problem:
         raise WireError(problem)

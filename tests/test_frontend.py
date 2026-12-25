@@ -160,7 +160,7 @@ def test_generation_is_a_root_over_generated_positions(m):
     gen = p.generate(5)
     toks = gen.token_ids
     assert len(toks) == 5 and gen.token_ids == toks    # sampled once, then fixed
-    assert gen.tokens == m.tokenizer.convert_ids_to_tokens(toks)
+    assert "".join(gen.tokens) == m.tokenizer.decode(toks)
     h = gen[:][at(m.spec, 0.5)].resid_post
     assert h.shape == (4, m.spec.hidden_size)          # the last token is never fed
     prog = WireProgram(reads=[WireRead("r", at(m.spec, 0.5), "resid_post",
@@ -261,13 +261,14 @@ def test_prompt_group_stacks_reads_and_broadcasts_writes(m):
     assert [p.version for p in g] == [4, 4, 4]
     ragged = g[:][:][1].resid_post                                  # an edit-only place: the same type
     assert type(ragged) is witt.ActivationRef and ragged.depth == 3 and "edit-only" in repr(ragged)
+    ragged *= torch.ones(s.hidden_size)                             # a factor for every feature
     with pytest.raises(ValueError, match="needs the activation's own value"):
-        ragged *= torch.ones(s.hidden_size)                         # per feature: would read what cannot be stacked
+        ragged.clamp_(0, 1)                                         # a function of numbers that cannot be stacked
     with pytest.raises(ValueError, match="ragged"):
         ragged + 1
     ragged[1:] *= 2.0                                               # members 1 and 2 of it
     ragged[1:] *= torch.tensor(0.5)                                 # one factor, as a 0-d tensor: the same edit
-    assert [p.version for p in g] == [4, 6, 6]
+    assert [p.version for p in g] == [5, 7, 7]
 
 
 def test_chat_spans_cover_message_content(m):

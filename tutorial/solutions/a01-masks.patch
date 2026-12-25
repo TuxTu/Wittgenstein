@@ -1,8 +1,8 @@
 diff --git a/docs/guide.md b/docs/guide.md
-index 7bde835..9c17a50 100644
+index 0a7d000..526c950 100644
 --- a/docs/guide.md
 +++ b/docs/guide.md
-@@ -65,7 +65,7 @@ no single shape (modules differ in width), so an address has no value: using
+@@ -84,7 +84,7 @@ no single shape (modules differ in width), so an address has no value: using
  
  A value's shape is `(token?, layer?, *features)`: the addressing order, with a
  single index dropping its axis. A selector is an int, a slice, a list or an
@@ -12,23 +12,23 @@ index 7bde835..9c17a50 100644
  layer 5", but on the tensor `x = p[:, 5].resid_post`, `x[:][5]` is row 5, as in
  torch. On a hybrid or MoE model, `m.spec.layers_with("attn_z")` lists the layers
 diff --git a/witt/frontend/address.py b/witt/frontend/address.py
-index 34977ae..d4f183e 100644
+index e93bda5..c2362bb 100644
 --- a/witt/frontend/address.py
 +++ b/witt/frontend/address.py
-@@ -319,7 +319,7 @@ def bind_next(pre: Location, key) -> ActivationRef:
-                 return bind_next(Location(root, pre.version, pre.tokens, ir.Index(-1)), key)
-             raise SiteError(f"bind a layer before the module {key!r} "
-                             f"(addressing is root[tokens][layers].module)")
+@@ -346,7 +346,7 @@ def bind_next(pre: Location, key) -> ActivationRef:
+                 raise SiteError(f"{key} is a hidden state at a layer (0 to {last}): name it before "
+                                 f"the module, {_written(pre)}[layer].{key}")
+             raise SiteError(f"after the token comes the layer, a number from 0 to {last}, not {key!r}")
 -        layers = ir.sel(key)
 +        layers = ir.sel(key, root._model.spec.n_layers)
          ir.resolve_layers(layers, root._model.spec.n_layers)         # a bad layer fails here
          return address_at(Location(root, pre.version, pre.tokens, layers))
      if not isinstance(key, str):
 diff --git a/witt/frontend/roots.py b/witt/frontend/roots.py
-index 00246d4..b48c9dc 100644
+index 4c5b4de..9e31122 100644
 --- a/witt/frontend/roots.py
 +++ b/witt/frontend/roots.py
-@@ -199,7 +199,7 @@ class Prompt(Root):
+@@ -267,7 +267,7 @@ class Prompt(Root):
              if step != 1:
                  raise ValueError("stepped slices are not supported")
              return ir.Slice(a, max(a, b))
@@ -37,20 +37,20 @@ index 00246d4..b48c9dc 100644
          n = len(self)
          first = s.i if isinstance(s, ir.Index) else min(s.items) if isinstance(s, ir.Items) and s.items else 0
          if first < -n:
-@@ -346,7 +346,7 @@ class Generation(Root):
-         """The same selectors as a prompt's (``ir.sel``), over the generated
-         positions whose activations exist: g[0] is the first generated token."""
-         n, P = len(self), len(self.prompt)
+@@ -467,7 +467,7 @@ class Generation(Root):
+                 raise SiteError(f"{key.label!r} ends in the last token this generation made, which the "
+                                 f"model never read: it has no hidden states. Generate one token more")
+             key = key.selector()
 -        s = ir.sel(key)
 +        s = ir.sel(key, n)
  
          def at(i: int) -> int:
              j = i + n if i < 0 else i
 diff --git a/witt/ir.py b/witt/ir.py
-index 103704f..bf5a9d7 100644
+index 7bf6773..3c189c8 100644
 --- a/witt/ir.py
 +++ b/witt/ir.py
-@@ -104,12 +104,38 @@ def fmt(s: Sel) -> str:
+@@ -105,12 +105,38 @@ def fmt(s: Sel) -> str:
      return str(list(s.items))
  
  
@@ -91,7 +91,7 @@ index 103704f..bf5a9d7 100644
      if isinstance(key, int):
          return Index(key)
      if isinstance(key, slice):
-@@ -117,8 +143,6 @@ def sel(key) -> Sel:
+@@ -118,8 +144,6 @@ def sel(key) -> Sel:
              raise ValueError("stepped slices are not supported")
          return Slice(0 if key.start is None else key.start, key.stop)
      if isinstance(key, torch.Tensor):
@@ -100,7 +100,7 @@ index 103704f..bf5a9d7 100644
          if key.is_floating_point():
              raise TypeError("positions are integers, not a floating-point tensor")
          if key.dim() == 0:
-@@ -126,7 +150,8 @@ def sel(key) -> Sel:
+@@ -127,7 +151,8 @@ def sel(key) -> Sel:
          key = key.flatten().tolist()
      if isinstance(key, (list, tuple, range)):
          if any(isinstance(i, bool) for i in key):
@@ -110,8 +110,8 @@ index 103704f..bf5a9d7 100644
          return Items(list(key)) if len(key) else Slice(0, 0)      # [] selects nothing, like 3:3
      try:
          return Index(operator.index(key))          # numpy integers and the like
-@@ -134,8 +159,9 @@ def sel(key) -> Sel:
-         raise TypeError(f"cannot select with {type(key).__name__}") from None
+@@ -136,8 +161,9 @@ def sel(key) -> Sel:
+         raise TypeError(f"cannot select with {type(key).__name__}{whole}") from None
  
  
 -_MASK = ("a boolean mask is not a selector (its True and False would be read as positions 1 "

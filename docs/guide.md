@@ -157,7 +157,8 @@ if d > 3: ...                                        # so does a branch
   is two tensors.
 * **A computed value is the tensor it holds.** Once a value (not an
   activation) has been looked at, in-place operations change it, as they
-  change any tensor, and later operations use it as it is then.
+  change any tensor, also through a view of it (`d[0].zero_()`), and later
+  operations use it as it is then.
   `v = h.detach().clone().requires_grad_()` gives a trainable plain tensor
   that starts at an activation's value; an optimizer steps it.
 * **Two things work differently.** `torch.autocast` does not apply to lazy
@@ -200,9 +201,12 @@ store. The rules:
 * **A read computes only what is blank.** After the read above,
   `p[2:4][1].resid_post` finds token 2 kept and asks the model for token 3
   alone. If nothing it refers to is blank, the model does not run.
-* **Part of a vector is kept as that part**: one attention head
-  (`attn_z[5]`), `x[..., :8]`, three logits (`logits[..., ids]`). When the
-  whole vector is kept, a slice of it is taken from there.
+* **Part of a vector comes with the whole of it** when the read is small: one
+  number, one attention head (`attn_z[5]`), a norm, three logits. The next
+  part or reduction of that vector is then worked out from what is kept,
+  without the model. When a read would bring more than 1 MB that way (whole
+  rows of logits, a sweep over many tokens and layers), only the part travels
+  and is kept.
 * **A generation shares its prompt's vectors.** At the prompt's tokens a
   generation and the prompt are the same units, computed and kept once. What
   the generation produced is kept under the generation alone.
@@ -244,13 +248,26 @@ p[2][8].mlp_out *= 0.0              # scale
 p[2][8].attn_out.zero_()            # zero-ablation; for mean-ablation, assign the mean
 p[3][9].attn_z[5] = 0.0             # one attention head
 x.clamp_(min=-10, max=10)           # any in-place torch method; F.relu(x, inplace=True) too
+x[..., 5] = 0.0                     # one feature; also a list of them, a mask: x[..., [5, 9]] *= 2
 x.T[0] = 0.0                        # through a view: x.T, x.view(...), x.unbind()[i], x.detach()
-p[1][1].mlp_out = p[1][1].mlp_out * 2    # as p[1][1].mlp_out *= 2: the right side is the state before
+p[1][1].mlp_out = p[1][1].mlp_out + v    # an assignment: the right side is the state before this line
 ```
 
 The rule is torch's: whatever would change `x`'s memory if `x` were a plain
 tensor edits the activation, and nothing else does.
 
+* **A line changes the entries it names.** `x[..., 5] = 0` holds feature 5 at 0,
+  and every other feature is what the model makes of it, whatever is edited
+  later; `x[::2] *= 2` acts on every other token, `x[x > 3] = 3` on the entries
+  above 3 at that line.
+* **An assignment sets numbers; `+=` and `*=` act while the model runs.**
+  `x[...] = 2 * x` reads `x` as it is at that line, and sets twice that.
+  `x *= 2` doubles whatever arrives there. For one layer, edited last, that is
+  the same. Two cases tell them apart. Several layers: with
+  `x = p[:][10:16].resid_post`, `x += v` adds `v` at each of the six layers, on
+  top of what the layers below pass on, while `x[...] = x + v` gives each layer
+  what it had, plus `v` once. A later edit further down: `x *= 2` doubles what
+  comes of it, while `x[...] = 2 * x` stays the numbers it was given.
 * **Pure operations never edit.** `x + v`, `x.add(v)`, `x.clamp(max=3)` are new
   values. So is `x.clone()`, and in-place operations on such a value change
   that value only.
@@ -264,7 +281,8 @@ tensor edits the activation, and nothing else does.
   `x[[1, 4]]` (distinct tokens, or layers) is a narrower ref of depth 3 and
   `x[[1, 4]].zero_()` edits those tokens. Any other advanced index (a mask,
   a list of features, a token twice) gives a value: `x[x > 0].zero_()`
-  changes that value only, while `x[x > 0] = 0` and `x[..., [1, 5]] = 0` edit.
+  changes that value only, while `x[x > 0] = 0`, `x[..., [1, 5]] = 0` and
+  `x[..., [1, 5]] += v` edit.
 * **Everything in place counts:** methods ending in `_`, `inplace=True`
   (`F.relu(x, inplace=True)`, `nn.ReLU(inplace=True)(x)`), functional forms
   (`F.leaky_relu_(x)`), initializers (`nn.init.normal_(x)`), `out=x`.
@@ -282,7 +300,9 @@ tensor edits the activation, and nothing else does.
   as through shared memory.
 * What torch refuses in place is refused at the line that writes it: a value
   that does not broadcast (`witt.EditError`, also a `RuntimeError`), a dtype
-  the activation cannot hold, a list or an array assigned into a row.
+  the activation cannot hold, a list or an array assigned into a row. One thing
+  more is refused: `NaN` assigned to features picked by a list or a mask (it
+  marks the ones an edit leaves alone).
 * A token past the end of a prompt is one a generation will produce: it can be
   edited (`p[len(p) + 3][20].resid_post += v` steers that one position), not
   read through the prompt.
@@ -313,14 +333,15 @@ themselves are untouched, and a tensor read between two edits still shows the
 state between them. An activation that an assignment decides is known without
 the model: reading back what you assigned runs nothing.
 
-**How an edit runs.** `+=` a value, `*=` by a number, `zero_()`, `fill_()` and
-assignment are applied inside the engine, at no extra cost. So is assigning
-`a * x + b` of the place itself as it is now (`x[...] = x * 0.5 + v`, `= v - x`,
-`= x / 4`): it is the edits `x *= a; x += b`, the same numbers, and it reaches
-positions a generation will produce, as they do. An edit that needs the
-activation's own value in any other way (`x.clamp_(...)`, `x[x > 0] = 0`,
-`x *= mask`, `x[...] = x / x.norm()`) reads the state first: one more forward
-of the prompt as it was.
+**How an edit runs.** `+=`, `-=`, `*=` and `/=` (by a number or a tensor),
+`zero_()`, `fill_()` and assignment are applied inside the engine, at no extra
+cost: on a whole activation or on any part of it, at tokens a generation will
+produce too. A line that is made from the numbers there reads them first, one
+more forward of the prompt as it was: a function of them (`x.clamp_(...)`), a
+mask of them (`x[x > 0] = 0`), an assignment that has the place itself on the
+right (`x[...] = x / x.norm()`, `x[...] = 0.5 * x + v`). Where `x *= 0.5` and
+`x += v` say what you mean, they save that forward, and they work at tokens to
+come, where there is nothing to read.
 
 ### Edits witt adds
 
@@ -470,9 +491,8 @@ witt.monitor(g).run(lambda ev: print(ev.piece, end=""))             # no value: 
 On a serving engine a monitored read leaves the GPU in the forward's one copy
 of captures, and a thread in the engine process writes it to shared memory
 when that copy completes; the client picks it up within a millisecond. The
-engine never waits for either: monitoring a projection on every generated
-position costs 1.5–3.6% of decode throughput on SGLang and vLLM, graph-resident
-or not (Qwen3-0.6B, batch 32; `docs/sglang-integration.md` §7). Leaving the loop early does not stop the
+engine never waits for either ([what it costs](performance.md#4-watching-a-generation)).
+Leaving the loop early does not stop the
 generation. A generation sampled before is replayed as a prefill of its own
 tokens, so its events then arrive together.
 
@@ -563,7 +583,6 @@ g[:][witt.ALL][10].resid_post += v      # one edit per member
 g[:][-1][10].resid_post = rows          # (2, d): row i to member i
 g[0], g[1:]                             # one member (a prompt); the address of some
 g[:][-1].logits.topk(5)                 # (2, 5) each: reduced per member, where it lives
-g[0]                                    # one member: a prompt
 
 c = m.chat([{"role": "user", "content": "Is Canberra the capital?"}])
 c[c.user[0]][10].resid_post             # every token of the user message
@@ -724,14 +743,15 @@ with both `top_k` and `top_p` set, SGLang takes the nucleus before the top-k
 cut, `docs/sglang-integration.md` §6.)
 `witt.load(path, engine="sglang", engine_args={...})` passes engine options to
 the engine in its own names (tensor parallelism: `{"tp_size": 2}` on SGLang,
-`{"tensor_parallel_size": 2}` on vLLM). Other options:
+`{"tensor_parallel_size": 2}` on vLLM). In a script, put the code under
+`if __name__ == "__main__":`: a serving engine starts processes that import the
+script again. Other options:
 
 | option | effect |
 |---|---|
 | `device="cpu"` / `"cuda"` / `"mps"` / `"auto"` | the torch backend's device (default: a CUDA device if one can be used, else an Apple GPU, `"mps"`, else the CPU; `"auto"` spreads over every CUDA GPU) |
 | `trust_remote_code=True` | run the Python code a checkpoint brings along for its model, config or tokenizer: only for one you trust. It works if the model is built like the ones witt knows |
-| `dtype=torch.float32` | weights and activations (default: float32 on the CPU, bfloat16 on a GPU, float16 on an Apple GPU before macOS 14). In bfloat16 a value depends slightly on what is batched with it (padding, attention kernels): compute a baseline in the same plan as the variants it is compared with. In a mixture-of-experts model, in any dtype, such a difference may choose another expert where two are rated equally, and what follows then differs by more |
-| `graph_sites={"resid_post": "all"}` | steering adds and reads at these sites decode inside the engine's CUDA graphs: no eager penalty (vLLM: the model is then not torch.compile'd; clean decode ~10% slower) |
+| `dtype="float32"`, or `torch.float32` | weights and activations (default: float32 on the CPU, bfloat16 on a GPU, float16 on an Apple GPU before macOS 14). SGLang runs in bfloat16 or float16 only, and refuses others. In bfloat16 a value depends slightly on what is batched with it (padding, attention kernels): compute a baseline in the same plan as the variants it is compared with. In a mixture-of-experts model, in any dtype, such a difference may choose another expert where two are rated equally, and what follows then differs by more |
 | `release_during_grad=("kv_cache",)` | on one GPU, the engine gives its memory back while gradients are computed (SGLang: the KV cache; vLLM's sleep mode: KV cache and weights) |
 | `grad_device="auto"` | the gradient backend spreads a large model over every visible GPU |
 | `grad_checkpoint=True / False / "auto"` | recompute decoder layers during backward (default: when a batch would fill the GPU) |
@@ -749,12 +769,12 @@ and `p[tokens][layers].module.edits` those that wrote that activation.)
 |---|---|
 | the type | `witt.ActivationRef`: every depth of `prompt → tokens → layers → module` (`ref.depth`), and every value computed from them |
 | load | `witt.load(path, engine=...)` → model; `m.n_layers`, `m.d_model`, `m.vocab_size`, `m.token(text)`, `m.tokenizer`, `m.spec` |
-| roots | `m.prompt(text or ids)`, `m.prompts([...])`, `m.chat(messages)`; `p.clone()`, `p.step(n)`, `p.generate(n, stop=..., ...)`, `p.logprob()`, `p.token_ids`, `p.tokens`, `p.text`, `p.version` |
+| roots | `m.prompt(text or ids)`, `m.prompts([...])`, `m.chat(messages)`; `p.clone()`, `p.step(n)`, `p.generate(n, stop=..., ...)`, `p.logprob()`, `p.token_ids`, `p.tokens`, `p.text`, `p.find(words)`, `p.version` |
 | chats | `c.user[i]`, `c.assistant[i]`, `c.system[i]`, `c.messages[i]`: spans of tokens, `span[a:b]`, `span.reasoning`; `c.add_user(text)`, `c.add_assistant(text or generation)`, `c.add_system(text)`, `c.add(message)` |
-| addresses | `p[tokens][layers].module`; `witt.GEN`, `witt.ALL`; `witt.MODULES` |
+| addresses | `p[tokens][layers].module`, where the tokens can be words of the text: `p["Eiffel Tower"]`; `witt.GEN`, `witt.ALL`; `witt.MODULES` |
 | generations | `g.text`, `g.tokens`, `g.token_ids`, `g[tokens][layers].module`, `g.logprob()` |
 | edits | PyTorch's in-place operations, and `project_out_`, `clamp_along_`, `add_normed_`, `add_lowrank_`, `set_features_`, `scale_features_`, `route_`, `block_` |
-| reductions | PyTorch's (§7), and `x.lens()`, `logits.next_logprob()`, `witt.SAE` |
+| reductions | PyTorch's (§7), and `x.lens()`, `x.words(k)`, `logits.next_logprob()`, `witt.SAE` |
 | computing | looking at a value; `witt.compute(*values)` for one plan; `witt.monitor(g, when=..., **values)` |
 | gradients | `torch.autograd.grad`, `.backward()`, `.retain_grad()` / `.grad`, `torch.no_grad()` |
 | errors | `witt.WittError`: `SiteError`, `CompileError`, `WireError`, `BackendError` |

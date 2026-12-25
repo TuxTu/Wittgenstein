@@ -1,8 +1,8 @@
 diff --git a/docs/framework-design.md b/docs/framework-design.md
-index 9a13e9d..62eedba 100644
+index 7eb86d7..3c0b3cc 100644
 --- a/docs/framework-design.md
 +++ b/docs/framework-design.md
-@@ -106,8 +106,8 @@ Decided here (the record's open items; `witt/frontend/`):
+@@ -110,8 +110,8 @@ Decided here (the record's open items; `witt/frontend/`):
    `F.linear`, `logits[..., ids]`, `log_softmax(-1)[..., ids]`,
    `topk`/`argmax`/`max` and `sae.encode(x)[..., ids]` become read transforms
    (§4). Each rewrite returns what the plain call would; what no rule covers is
@@ -13,7 +13,7 @@ index 9a13e9d..62eedba 100644
  * **Gradients are PyTorch's**: `torch.autograd.grad(f, [activation or leaf])`,
    `f.backward()`, `x.retain_grad()` / `x.grad`; `torch.no_grad()` plans every
    state as non-differentiable. A patch value that requires grad makes its
-@@ -145,7 +145,7 @@ Decided here (the record's open items; `witt/frontend/`):
+@@ -149,7 +149,7 @@ Decided here (the record's open items; `witt/frontend/`):
    records, which are never rewritten.
  * **Read transforms** lower onto the wire, so they run where the activation
    is: `project(basis)`, `gather(cols)`, `logprob(token_ids)`, `next_logprob`,
@@ -23,9 +23,10 @@ index 9a13e9d..62eedba 100644
  
  ## 4a. The sheet and the store
 diff --git a/docs/guide.md b/docs/guide.md
+index 23f28f2..4c29105 100644
 --- a/docs/guide.md
 +++ b/docs/guide.md
-@@ -635,6 +635,7 @@
+@@ -655,6 +655,7 @@ lens = p[:, :].resid_post.lens()                  # (T, L, vocab), lazy
  vals, ids = lens.topk(5)                          # (T, L, 5) each
  lp = lens.log_softmax(-1)[..., [paris]]           # (T, L, 1): when does the answer appear?
  lens[..., [paris, rome]]                          # (T, L, 2): two tokens' logits, two head rows
@@ -33,22 +34,22 @@ diff --git a/docs/guide.md b/docs/guide.md
  tuned = p[:, 12].resid_post.lens((A, b))          # tuned lens: x + x·A + b first
  ```
  
-@@ -754,7 +755,7 @@
- | addresses | `p[tokens][layers].module`; `witt.GEN`, `witt.ALL`; `witt.MODULES` |
+@@ -775,7 +776,7 @@ and `p[tokens][layers].module.edits` those that wrote that activation.)
+ | addresses | `p[tokens][layers].module`, where the tokens can be words of the text: `p["Eiffel Tower"]`; `witt.GEN`, `witt.ALL`; `witt.MODULES` |
  | generations | `g.text`, `g.tokens`, `g.token_ids`, `g[tokens][layers].module`, `g.logprob()` |
  | edits | PyTorch's in-place operations, and `project_out_`, `clamp_along_`, `add_normed_`, `add_lowrank_`, `set_features_`, `scale_features_`, `route_`, `block_` |
--| reductions | PyTorch's (§7), and `x.lens()`, `logits.next_logprob()`, `witt.SAE` |
-+| reductions | PyTorch's (§7), and `x.lens()`, `logits.next_logprob()`, `logits.entropy()`, `witt.SAE` |
+-| reductions | PyTorch's (§7), and `x.lens()`, `x.words(k)`, `logits.next_logprob()`, `witt.SAE` |
++| reductions | PyTorch's (§7), and `x.lens()`, `x.words(k)`, `logits.next_logprob()`, `logits.entropy()`, `witt.SAE` |
  | computing | looking at a value; `witt.compute(*values)` for one plan; `witt.monitor(g, when=..., **values)` |
  | gradients | `torch.autograd.grad`, `.backward()`, `.retain_grad()` / `.grad`, `torch.no_grad()` |
  | errors | `witt.WittError`: `SiteError`, `CompileError`, `WireError`, `BackendError` |
 diff --git a/witt/frontend/ref.py b/witt/frontend/ref.py
-index 34c9845..9c52418 100644
+index de159b6..676268b 100644
 --- a/witt/frontend/ref.py
 +++ b/witt/frontend/ref.py
-@@ -1141,6 +1141,13 @@ class ActivationRef:
-         from . import pushdown
-         return pushdown.next_logprob(self)
+@@ -1194,6 +1194,13 @@ class ActivationRef:
+         from . import words
+         return words.likely(self, k)
  
 +    def entropy(self) -> "ActivationRef":
 +        """Of logits (or a lens): the entropy of the next-token distribution at
@@ -61,7 +62,7 @@ index 34c9845..9c52418 100644
      @classmethod
      def __torch_function__(cls, func, types, args=(), kwargs=None):
 diff --git a/witt/transforms.py b/witt/transforms.py
-index cd86e6c..e2d02cb 100644
+index fb404d0..4ed1292 100644
 --- a/witt/transforms.py
 +++ b/witt/transforms.py
 @@ -9,6 +9,9 @@ backends (the reference oracle reads raw activations only).
@@ -73,13 +74,15 @@ index cd86e6c..e2d02cb 100644
 +                    probability 0 (logit −inf) adds 0
      topk(k)         [values, indices] of the k largest     (n, d) -> (n, 2k)
                      (indices as fp32: exact below 2^24, any vocabulary)
-     features(enc)   JumpReLU(x @ Wᵀ + b, θ)  (n, d) -> (n, k)   SAE feature activations
-@@ -31,10 +34,10 @@ import torch
+     top_logprob(k)  the same of log_softmax(x): the k likeliest tokens
+@@ -32,12 +35,12 @@ import torch
  
  from .core.sites import STREAM_MODULES
  
--KINDS = ("project", "gather", "logprob", "next_logprob", "topk", "features", "lens")
-+KINDS = ("project", "gather", "logprob", "next_logprob", "entropy", "topk", "features", "lens")
+-KINDS = ("project", "gather", "logprob", "next_logprob", "topk", "top_logprob", "features", "lens")
++KINDS = ("project", "gather", "logprob", "next_logprob", "entropy", "topk", "top_logprob", "features", "lens")
+ #: The k largest entries of a row, and where they are.
+ TOP = ("topk", "top_logprob")
  #: Reductions of a next-token distribution: they read logits, whole (directly,
  #: or through a lens), and give one number per row.
 -OF_LOGITS = ("next_logprob",)
@@ -87,7 +90,7 @@ index cd86e6c..e2d02cb 100644
  #: Reductions that need the token after each row (to score it).
  NEEDS_NEXT_TOKEN = ("next_logprob",)
  LENS_CHUNK = 1024
-@@ -116,6 +119,11 @@ class Transform:
+@@ -123,6 +126,11 @@ class Transform:
      def next_logprob(cls) -> "Transform":
          return cls("next_logprob")
  
@@ -99,7 +102,7 @@ index cd86e6c..e2d02cb 100644
      @classmethod
      def topk(cls, k: int) -> "Transform":
          return cls("topk", size=int(k))
-@@ -262,6 +270,11 @@ def apply(t: Optional[Transform], x: torch.Tensor, next_ids: Optional[torch.Tens
+@@ -282,6 +290,11 @@ def apply(t: Optional[Transform], x: torch.Tensor, next_ids: Optional[torch.Tens
          known = next_ids >= 0
          out = torch.log_softmax(x.float(), dim=-1).gather(1, next_ids.clamp_min(0)[:, None])
          return torch.where(known[:, None], out, torch.full_like(out, float("nan")))

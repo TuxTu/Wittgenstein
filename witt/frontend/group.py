@@ -17,9 +17,13 @@ from __future__ import annotations
 
 from typing import List, Optional, Sequence
 
+from ..core.sites import MODULES
 from .address import group, stacked
 from .roots import Generation, Prompt
 from .ref import ActivationRef
+
+#: How many of its prompts a group shows.
+SHOWN = 8
 
 
 class _Members(ActivationRef):
@@ -33,7 +37,10 @@ class _Members(ActivationRef):
         if isinstance(key, int) and not isinstance(key, bool):
             return self._items[key]
         if isinstance(key, str):
-            raise TypeError(f"bind members, tokens and a layer before the module {key!r}")
+            raise TypeError(f"say first which prompts of the group: g[:][{key!r}] is of all of them, "
+                            f"g[0][{key!r}] of the first" if key not in MODULES else
+                            f"{key} is a hidden state of a token at a layer: g[:][token][layer].{key} "
+                            f"is that of every prompt of the group")
         chosen = self._items[key] if isinstance(key, slice) else [self._items[i] for i in key]
         if not chosen:
             raise IndexError("the selection names no member of the group")
@@ -75,7 +82,10 @@ class PromptGroup(_Members):
         return stacked([p.logprob() for p in self.prompts])
 
     def __repr__(self) -> str:
-        return f"PromptGroup({len(self)} prompts)"
+        shown = [repr(p) for p in self.prompts[:SHOWN]]
+        if len(self) > SHOWN:
+            shown.append(f"... and {len(self) - SHOWN} more")
+        return "PromptGroup([" + ",\n             ".join(shown) + "])"
 
 
 class GroupGeneration(_Members):
@@ -88,10 +98,10 @@ class GroupGeneration(_Members):
     @property
     def token_ids(self) -> List[List[int]]:
         """Every member's sample, generated in one batched plan."""
-        out = [t.tolist() for t in self._model.compute(list(self.generations))]
-        for g, ids in zip(self.generations, out):
-            g._count = len(ids)
-        return out
+        new = [g for g in self.generations if g._ids is None]
+        for g, ids in zip(new, self._model.compute(new) if new else ()):
+            g._sampled(ids.tolist())
+        return [g.token_ids for g in self.generations]
 
     def _bind(self, key):
         """Naming their positions takes their lengths: those that may stop early
@@ -112,4 +122,7 @@ class GroupGeneration(_Members):
         return stacked([g.logprob(through_thoughts) for g in self.generations])
 
     def __repr__(self) -> str:
-        return f"GroupGeneration({len(self)} generations)"
+        """Shown, they are their texts: looking at them runs them."""
+        if self._model._busy:
+            return f"GroupGeneration({len(self)} generations, running)"
+        return "GroupGeneration([" + ",\n                 ".join(map(repr, self.texts)) + "])"

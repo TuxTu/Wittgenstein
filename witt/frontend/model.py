@@ -15,8 +15,12 @@ from __future__ import annotations
 
 import contextvars
 import operator
+import os
+import sys
 import threading
+import warnings
 import weakref
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Union
 
 import torch
@@ -25,7 +29,7 @@ from .. import ir
 from ..core.sites import ModelSpec
 from ..errors import SiteError
 from ..execute import Executor
-from .address import locations
+from .address import locations, missing
 from .ref import ActivationRef
 
 if TYPE_CHECKING:
@@ -36,6 +40,23 @@ if TYPE_CHECKING:
 
 #: Set in a thread while it runs a monitor's callback: the model is busy there.
 DELIVERING = threading.local()
+
+#: What a loop is told that has run the model many times, once a look (``Model._looked``).
+LOOKS = 10
+TOGETHER = {
+    "value": ("this line has run the model {n} times, for one value each time. Values that do not "
+              "depend on each other need one run: collect them in a list, then witt.compute(the_list)"),
+    "generation": ("this line has run the model {n} times, for one generation each time. Generations that "
+                   "do not depend on each other run together: m.prompts([text, text, ...]).generate(n).texts"),
+}
+
+#: What is looked for on a model under other names, and where it is.
+_ELSEWHERE = {
+    **dict.fromkeys(("generate", "run", "answer", "complete", "predict"), "m.prompt(text).generate(10).text goes on with a text"),
+    **dict.fromkeys(("layers", "modules", "blocks"),
+                    "m.n_layers is how many layers it has, and what leaves one is p[token][layer].resid_post, of a prompt p"),
+    **dict.fromkeys(("tokenize", "encode", "tokens"), "the tokens of a text are m.prompt(text).tokens"),
+}
 
 #: The models of the enclosing ``with m:`` clauses, innermost last. Per thread
 #: and per asyncio task, as torch's grad mode is.
@@ -105,9 +126,14 @@ class Model:
         self.executor = Executor(self.spec, forward, forward if grad is None else grad,
                                  cache_bytes=cache_bytes, dtype=dtype)
         self._lock = threading.RLock()            # one plan at a time (a monitor runs in a thread)
+        self._looks: Dict[tuple, list] = {}       # a line of the caller's -> [its code, runs for one look]
         self.last = None                          # the most recent compute's plan and timings
         # Activations that asked to keep their gradient (``retain_grad``), by handle.
         self._retained: "weakref.WeakValueDictionary[int, Any]" = weakref.WeakValueDictionary()
+
+    def __getattr__(self, name: str):
+        """What a model does not have: says where to look."""
+        raise AttributeError(name if name[:1] == "_" else missing(self, name, _ELSEWHERE))
 
     # -- scope: ``with m:`` ---------------------------------------------------------
     def __enter__(self) -> "Model":
@@ -138,18 +164,26 @@ class Model:
         try:                                     # a tensor or an array: its ids, at C speed
             ids = list(map(operator.index, text.tolist() if hasattr(text, "tolist") else text))
         except TypeError:
-            raise TypeError(f"a prompt is a text (str) or token ids (a list of ints), "
+            many = isinstance(text, (list, tuple)) and any(isinstance(t, str) for t in text)
+            raise TypeError("a prompt is one text; several are m.prompts([...])" if many else
+                            f"a prompt is a text (str) or token ids (a list of ints), "
                             f"not {type(text).__name__}") from None
         if not ids:
             raise ValueError("a prompt needs at least one token")
         return Prompt(self, ids)
 
     def prompts(self, texts: Sequence[Union[str, Sequence[int]]], **kw) -> "PromptGroup":
+        """A prompt of each text (or list of token ids), as a group that runs together."""
         from .group import PromptGroup
+        if isinstance(texts, str):
+            raise TypeError(f"prompts takes a list of texts, m.prompts([{texts!r}, ...]); of one text it is "
+                            f"m.prompt({texts!r})")
         return PromptGroup([self.prompt(t, **kw) for t in texts])
 
-    def chat(self, messages: List[Dict[str, str]], *, add_generation_prompt: bool = True,
+    def chat(self, messages: Union[str, List[Dict[str, str]]], *, add_generation_prompt: bool = True,
              **kw) -> "Chat":
+        """A conversation, through the model's chat template: messages of a role
+        and a content, or a text, which is one message of the user."""
         from .chat import Chat
         return Chat(self, messages, add_generation_prompt=add_generation_prompt, **kw)
 
@@ -204,7 +238,11 @@ class Model:
         activations keeps its result: looking at it again costs nothing. An
         activation keeps none: its numbers are in the store, and looking at it
         again reads them there."""
-        tree = values[0] if len(values) == 1 else list(values)
+        return self._compute(values[0] if len(values) == 1 else list(values))
+
+    def _compute(self, tree, own: bool = True):
+        """``compute``. ``own`` False, for who only looks at the values: they are
+        what the store keeps, without a copy."""
         leaves = _leaves(tree)
         _refuse_unreadable(leaves)
         lazies = list({id(v): v for v in leaves if type(v) is ActivationRef and v._value is None}.values())
@@ -212,28 +250,54 @@ class Model:
         got, sampled = {}, {}
         if lazies or gens:
             out = self._evaluate([t._node for t in lazies], [g.run for g in gens])
+            if out.executed and len(lazies) + len(gens) == 1 and not any(v.requires_grad for v in out.values):
+                self._looked("value" if lazies else "generation")
             for t, value in zip(lazies, out.values):
-                got[id(t)] = t._take(_delivered(value, t))
+                got[id(t)] = t._take(_delivered(value, t, own=own))
             for g in gens:
                 sampled[id(g)] = torch.tensor(out.outputs[(g.run.prompt, g.run.version, g.run.id)])
         result = [(v._value if v._value is not None else got[id(v)]) if type(v) is ActivationRef
                   else sampled[id(v)] if _is_generation(v) else v for v in leaves]
         return _rebuild(tree, iter(result))
 
+    @property
+    def _busy(self) -> bool:
+        """Whether this is a monitor's callback: the model is running its generation."""
+        return getattr(DELIVERING, "active", False)
+
     def _evaluate(self, wants=(), runs=(), live=None):
         """One plan on the executor, one at a time."""
-        if getattr(DELIVERING, "active", False):
+        if self._busy:
             raise RuntimeError("a monitor callback cannot compute: the model is running its "
                                "generation (iterate the monitor, or compute after run())")
         with self._lock:
             out = self.executor.evaluate(self._prompts, wants, runs, self._runs, live=live,
                                          differentiable=torch.is_grad_enabled())
-        self.last = out                  # the plan and timings of the most recent compute
+        self.last = replace(out, values=[], _probes={})     # the plan and timings, and none of the numbers
         return out
 
     def _outputs(self, gen) -> List[int]:
         out = self._evaluate((), [gen.run])
+        if out.executed:
+            self._looked("generation")
         return list(out.outputs[(gen.run.prompt, gen.run.version, gen.run.id)])
+
+    def _looked(self, what: str) -> None:
+        """The model ran for one look. When the same line of the caller's has
+        done that ``LOOKS`` times, it is likely a loop whose looks could be one
+        run: say so, once. (Statements typed one by one are different code.)"""
+        frame = sys._getframe(2)
+        while frame is not None and frame.f_code.co_filename.startswith(_FRONT_END):
+            frame = frame.f_back
+        if frame is None or frame.f_code.co_filename.startswith(_WITT):       # witt's own methods
+            return
+        code, line = frame.f_code, frame.f_lineno
+        if len(self._looks) > 1024:
+            self._looks.clear()
+        seen = self._looks.setdefault((id(code), line), [code, 0])            # held: its id stays its own
+        seen[1] += 1
+        if seen[1] == LOOKS:
+            warnings.warn_explicit(TOGETHER[what].format(n=LOOKS), UserWarning, code.co_filename, line)
 
     # -- gradients: what torch.autograd.grad and ActivationRef.backward do with lazy tensors -----
     def _grad(self, outputs, inputs, *, grad_outputs=None, retain_graph=None, create_graph=False,
@@ -351,6 +415,11 @@ class _Held(Mapping):
         return len(self._refs)
 
 
+#: Where this code is: witt, its front end, and torch, which calls it back.
+_WITT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + os.sep
+_FRONT_END = (os.path.dirname(os.path.abspath(__file__)) + os.sep, os.path.join(_WITT, "__init__.py"),
+              os.path.dirname(os.path.abspath(torch.__file__)) + os.sep)
+
 #: Sites a gradient cannot be taken at, and why.
 NO_GRAD = {
     "logits": "it is read-only; differentiate w.r.t. final_norm (the LM head's input), "
@@ -411,19 +480,21 @@ def _rebuild(x, results):
     return next(results)
 
 
-def _delivered(value, t, shape: bool = True) -> torch.Tensor:
+def _delivered(value, t, shape: bool = True, own: bool = True) -> torch.Tensor:
     """A computed value as its tensor promised it: that shape (``shape``: it
-    promised one) and dtype, on the CPU, and the caller's own (not a view of the
-    capture cache). Differentiable values stay on their graph."""
+    promised one) and dtype, on the CPU, and the caller's own (``own``; else it
+    may be a view of what the store keeps). Differentiable values stay on their
+    graph."""
     if not isinstance(value, torch.Tensor):
         value = torch.as_tensor(value)
     if shape and tuple(value.shape) != tuple(t.shape):
         raise RuntimeError(f"witt computed a value of shape {tuple(value.shape)} for a tensor "
                            f"of shape {tuple(t.shape)}: please report this")
-    owned = value.requires_grad
     if value.dtype != t.dtype or value.device.type != "cpu":
-        value, owned = value.to(device="cpu", dtype=t.dtype), True
-    return value if owned else value.clone()
+        return value.to(device="cpu", dtype=t.dtype).contiguous()
+    if value.requires_grad or not own:
+        return value.contiguous()
+    return value.clone(memory_format=torch.contiguous_format)
 
 
 def _shaped(grads: list, place) -> torch.Tensor:

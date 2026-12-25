@@ -11,6 +11,7 @@ backends (the reference oracle reads raw activations only).
                     each position; NaN where no next token was computed
     topk(k)         [values, indices] of the k largest     (n, d) -> (n, 2k)
                     (indices as fp32: exact below 2^24, any vocabulary)
+    top_logprob(k)  the same of log_softmax(x): the k likeliest tokens
     features(enc)   JumpReLU(x @ Wᵀ + b, θ)  (n, d) -> (n, k)   SAE feature activations
                     (enc = witt.SAE.encoder(ids): the chosen features only)
     lens(T, then)   logits of a residual-stream row: final norm and unembedding
@@ -31,7 +32,9 @@ import torch
 
 from .core.sites import STREAM_MODULES
 
-KINDS = ("project", "gather", "logprob", "next_logprob", "topk", "features", "lens")
+KINDS = ("project", "gather", "logprob", "next_logprob", "topk", "top_logprob", "features", "lens")
+#: The k largest entries of a row, and where they are.
+TOP = ("topk", "top_logprob")
 #: Reductions of a next-token distribution: they read logits, whole (directly,
 #: or through a lens), and give one number per row.
 OF_LOGITS = ("next_logprob",)
@@ -65,7 +68,7 @@ class Transform:
     kind: str
     arg: Optional[torch.Tensor] = None    # (k, d) basis, (k, d + 2) SAE encoder,
     #                                       (d + 1, d) lens translator, or int64 indices
-    size: int = 0                         # topk: k
+    size: int = 0                         # topk, top_logprob: k
     then: Optional["Transform"] = None    # lens: the reduction of its logits
 
     def __post_init__(self):
@@ -125,6 +128,10 @@ class Transform:
         return cls("topk", size=int(k))
 
     @classmethod
+    def top_logprob(cls, k: int) -> "Transform":
+        return cls("top_logprob", size=int(k))
+
+    @classmethod
     def features(cls, encoder: torch.Tensor) -> "Transform":
         """SAE feature activations; ``encoder`` is ``SAE.encoder(ids)``: (k, d + 2)."""
         return cls("features", encoder)
@@ -160,7 +167,7 @@ class Transform:
             return vocab if self.then is None else self.then.width(vocab)
         if self.kind in OF_LOGITS:
             return 1
-        if self.kind == "topk":
+        if self.kind in TOP:
             return 2 * self.size
         return self.arg.shape[0]
 
@@ -173,6 +180,13 @@ class Transform:
         backend must know that token, which a live read or the engines' lens
         path does not."""
         return self.last.kind in NEEDS_NEXT_TOKEN
+
+    @property
+    def of_vector(self) -> bool:
+        """It is computed from the vector alone, so it can be applied to one that
+        is kept: not a lens (it takes the model's head), nor a score of the
+        token after it."""
+        return self.kind != "lens" and not self.needs_next_token
 
     def site_problem(self, module: str, cols=None) -> Optional[str]:
         """Why this transform cannot read ``module`` (or its slice ``cols``), or None:
@@ -206,9 +220,9 @@ class Transform:
         elif self.kind == "features":
             if self.arg is None or self.arg.dim() != 2 or self.arg.shape[1] != d + 2:
                 return f"features needs a packed (k, {d + 2}) SAE encoder"
-        elif self.kind == "topk":
+        elif self.kind in TOP:
             if not 0 < self.size <= d:
-                return f"topk needs 0 < k <= {d}"
+                return f"{self.kind} needs 0 < k <= {d}"
         elif self.kind in ("gather", "logprob"):
             if self.arg is None or self.arg.numel() == 0:
                 return f"{self.kind} needs indices"
@@ -257,8 +271,11 @@ def apply(t: Optional[Transform], x: torch.Tensor, next_ids: Optional[torch.Tens
         return activations(x, a.float())
     if t.kind == "gather":
         return x.index_select(1, a)
-    if t.kind == "topk":
-        v, i = x.float().topk(t.size, dim=1)
+    if t.kind in TOP:
+        v, i = x.topk(t.size, dim=1)                # in x's dtype: the same entries, sooner
+        v = v.float()
+        if t.kind == "top_logprob":
+            v = v - torch.logsumexp(x.float(), dim=1, keepdim=True)
         return torch.cat([v, i.float()], dim=1)
     if t.kind == "logprob":
         return torch.log_softmax(x.float(), dim=-1).index_select(1, a)

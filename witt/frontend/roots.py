@@ -17,11 +17,14 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import operator
+import warnings
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .. import edits, ir
-from ..core.sites import check_site
+from ..compile import token_positions
+from ..core.sites import LAST_LAYER_MODULES, MODULES, check_site
 from ..errors import SiteError
+from . import words
 from .address import Location, address_at, value_for
 from .carry import Moved, hand_on
 from .ref import ActivationRef
@@ -90,6 +93,11 @@ class Span:
         return f"Span({self.label + ' ' if self.label else ''}{what})"
 
 
+def short(text: str) -> str:
+    """A text as it is shown on a line: of a long one, its start."""
+    return repr(text if len(text) <= 40 else text[:37] + "...")
+
+
 # ---------------------------------------------------------------------------
 # Roots
 # ---------------------------------------------------------------------------
@@ -101,14 +109,61 @@ class Root(ActivationRef):
     _model: Any
     _ir_prompt: ir.Prompt
     _run_id: Optional[str] = None
+    _spelled: Optional[words.Spelled] = None       # its tokens as text, once asked for
     depth = 0
 
     def _bind(self, key) -> ActivationRef:
         """Binds tokens: the first narrowing takes the version."""
-        if isinstance(key, str):
-            raise SiteError(f"bind tokens and a layer before the module {key!r} "
-                            f"(addressing is root[tokens][layers].module)")
+        if isinstance(key, str) and key in MODULES and not words.find(self._spelling(), key):
+            layer = "" if key in LAST_LAYER_MODULES else "[5]"
+            raise SiteError(f"{key} is a hidden state of a token at a layer: name these first, "
+                            f"p[token][layer].{key}, as in p[-1]{layer}.{key}")
         return address_at(Location(self, self._snapshot(), self._token_selector(key)))
+
+    # -- its tokens as text --------------------------------------------------------------
+    def _spelling(self) -> words.Spelled:
+        if self._spelled is None:
+            self._spelled = words.spell(self._model.tokenizer, self.token_ids)
+        return self._spelled
+
+    @property
+    def tokens(self) -> List[str]:
+        """Each token as text (the space before a word is part of its token)."""
+        return list(self._spelling().pieces)
+
+    def _said(self, tokens: ir.Sel, first: int = 0) -> str:
+        """The tokens of an address as the text they are, to show with it: empty
+        when they are still to come. ``first``: the position of its first token."""
+        pos = token_positions(tokens, len(self))
+        if pos.last is None or not first <= pos.first <= pos.last < first + len(self.token_ids):
+            return ""
+        pieces = self._spelling().pieces
+        if not pos.is_explicit:
+            return short("".join(pieces[pos.start - first:pos.stop - first]))
+        said = [repr(pieces[t - first]) for t in pos.items.tolist()]
+        return ", ".join(said[:6]) + (", ..." if len(said) > 6 else "")
+
+    def find(self, text: str, occurrence: Optional[int] = None) -> Span:
+        """The tokens that some words of the text are, as a span:
+        ``p.find("Eiffel Tower")``, of which ``[-1]`` is the last and ``len()``
+        how many they are. ``p["Eiffel Tower"]`` names them in an address.
+        Whole words are preferred ("is" is not found in "This" when it is there
+        by itself), and a token partly in the words is taken whole. Words that
+        are there more than once are refused, unless ``occurrence`` says which:
+        counted from 0, or, negative, from the last."""
+        if not isinstance(text, str):
+            raise TypeError(f"find takes a piece of the text, not {type(text).__name__}")
+        runs = words.find(self._spelling(), text)
+        if not runs:
+            raise words.not_there(text, self._spelling().text)
+        if occurrence is None:
+            if len(runs) > 1:
+                raise words.several(text, runs)
+            occurrence = 0
+        elif not -len(runs) <= occurrence < len(runs):
+            raise SiteError(f"{text!r} is in this text {len(runs)} times: there is no occurrence "
+                            f"{occurrence} (they count from 0)")
+        return Span(*runs[occurrence], label=text)
 
     def __iter__(self):
         """Token by token: each an address with that token bound."""
@@ -155,11 +210,6 @@ class Prompt(Root):
         return list(self._ir_prompt.input_ids)
 
     @property
-    def tokens(self) -> List[str]:
-        """Each token as text."""
-        return self._model.tokenizer.convert_ids_to_tokens(self.token_ids)
-
-    @property
     def text(self) -> str:
         if self._text is None:
             self._text = self._model.tokenizer.decode(self.token_ids)
@@ -179,7 +229,7 @@ class Prompt(Root):
         on its sheet (``witt.sheet``). ``p[t][l].module.edits`` are those that
         wrote that activation."""
         from ..sheet import sheet_of
-        return sheet_of(self._ir_prompt).describe()
+        return sheet_of(self._ir_prompt).describe(said=self._said)
 
     def clone(self) -> "Prompt":
         """A new prompt with this one's tokens and its edits so far: a branch to
@@ -188,6 +238,7 @@ class Prompt(Root):
         The clone does not hold this prompt: a search that goes on from the
         newest clone keeps that one alone."""
         q = self._twin()
+        q._spelled = self._spelled
         hand_on(self, q)                          # its edits, and what is kept: the same vectors
         return q
 
@@ -207,6 +258,8 @@ class Prompt(Root):
             return ir.Slice(len(self), None)
         if key is ALL:
             return ir.Slice(0, None)
+        if isinstance(key, str):
+            key = self.find(key)
         if isinstance(key, Span):
             return key.selector()
         if isinstance(key, slice):
@@ -250,8 +303,8 @@ class Prompt(Root):
             return list(range(s.start, n if s.stop is None else min(s.stop, n)))
         return [i + n if i < 0 else i for i in s.items]
 
-    def _write(self, loc: Location, op: str, value, scale: float) -> None:
-        """Record one edit at a location: append a patch (version + 1)."""
+    def _patch(self, loc: Location, op: str, value, scale: float) -> ir.Patch:
+        """One edit at a location, checked: ``address.write`` records it."""
         problem = edits.site_problem(loc.module, op, loc.cols)
         if problem:
             raise TypeError(problem)
@@ -260,7 +313,7 @@ class Prompt(Root):
             if lazy._model is not self._model:
                 raise ValueError("values from two different models cannot be combined")
             self._keep.append(lazy)
-        self._ir_prompt.patches.append(ir.Patch(loc.region(), op, v, scale))
+        return ir.Patch(loc.region(), op, v, scale)
 
     # -- inference -------------------------------------------------------------------
     def generate(self, max_new_tokens: int = 32, *, temperature: float = 0.0, top_p: float = 1.0,
@@ -302,8 +355,7 @@ class Prompt(Root):
         return self[:-1].logits.next_logprob()
 
     def __repr__(self) -> str:
-        short = self.text if len(self.text) <= 40 else self.text[:37] + "..."
-        return f"Prompt({self.id} @v{self.version}, {len(self)} tokens: {short!r})"
+        return f"Prompt({self.id} @v{self.version}, {len(self)} tokens: {short(self.text)})"
 
 
 class Generation(Root):
@@ -321,7 +373,11 @@ class Generation(Root):
         thoughts), from ``latent_from`` = (layer, module), by default the final
         norm's output, what the LM head sees. Those k sampled tokens are
         placeholders: ``logprob()[k:]`` scores the language that follows."""
-        max_new_tokens = operator.index(max_new_tokens)  # 8.0 is no count of tokens
+        try:
+            max_new_tokens = operator.index(max_new_tokens)          # 8.0 is no count of tokens
+        except TypeError:
+            raise TypeError(f"how many tokens to generate is a whole number, as in p.generate(10), "
+                            f"not {max_new_tokens!r}") from None
         if max_new_tokens < 1:
             raise ValueError("a generation produces at least one token")
         self.prompt, self.max_new_tokens = prompt, max_new_tokens
@@ -346,8 +402,10 @@ class Generation(Root):
                           sampling=self.sampling, stop=ends, latent=latent,
                           latent_from=source if latent else None)
         self._count: Optional[int] = None if ends else max_new_tokens      # tokens (None: not known yet)
+        self._ids: Optional[List[int]] = None                              # ... themselves, once sampled
         self._model._register_run(self)
         self._replay: Dict[bool, Any] = {}
+        _warn_out_of_reach(prompt, len(prompt) + max_new_tokens - 1)
 
     @property
     def _tokens(self) -> int:
@@ -364,21 +422,19 @@ class Generation(Root):
     def edits(self) -> tuple:
         """The edits of its prompt that this generation was sampled under."""
         from ..sheet import sheet_of
-        return sheet_of(self._ir_prompt).describe(version=self.version)
+        return sheet_of(self._ir_prompt).describe(version=self.version, said=self.prompt._said)
 
     # -- the sample ------------------------------------------------------------------
     @property
     def token_ids(self) -> List[int]:
         """The sampled tokens: all ``max_new_tokens`` of them, or up to the one
         it stopped at. Sampled once, then fixed."""
-        ids = self._model._outputs(self)
-        self._count = len(ids)
-        return ids
+        if self._ids is None:
+            self._sampled(self._model._outputs(self))
+        return list(self._ids)
 
-    @property
-    def tokens(self) -> List[str]:
-        """Each sampled token as text."""
-        return self._model.tokenizer.convert_ids_to_tokens(self.token_ids)
+    def _sampled(self, ids: List[int]) -> None:
+        self._ids, self._count = ids, len(ids)
 
     @property
     def text(self) -> str:
@@ -390,6 +446,9 @@ class Generation(Root):
     def __str__(self) -> str:
         return self.text
 
+    def _said(self, tokens: ir.Sel, first: int = 0) -> str:
+        return "" if self._ids is None else Root._said(self, tokens, len(self.prompt))     # showing runs nothing
+
     # -- addressing hooks ----------------------------------------------------------
     def __len__(self) -> int:
         return self._tokens - 1                        # computed generated positions
@@ -400,11 +459,21 @@ class Generation(Root):
     def _token_selector(self, key) -> ir.Sel:
         """The same selectors as a prompt's (``ir.sel``), over the generated
         positions whose activations exist: g[0] is the first generated token."""
+        if isinstance(key, str):
+            key = self.find(key)
         n, P = len(self), len(self.prompt)
+        if isinstance(key, Span):
+            if key.stop > n:
+                raise SiteError(f"{key.label!r} ends in the last token this generation made, which the "
+                                f"model never read: it has no hidden states. Generate one token more")
+            key = key.selector()
         s = ir.sel(key)
 
         def at(i: int) -> int:
             j = i + n if i < 0 else i
+            if j == n:
+                raise IndexError(f"generated token {i} is the last one made, which the model never read: it "
+                                 f"has no hidden states. Generate one token more")
             if not 0 <= j < n:
                 raise IndexError(f"generated token {i} out of the {n} whose activations exist")
             return P + j
@@ -423,7 +492,7 @@ class Generation(Root):
             return list(range(s.start, s.stop))
         return list(s.items)
 
-    def _write(self, loc, op, value, scale):
+    def _patch(self, loc, op, value, scale):
         raise TypeError("a generation is a sample, not editable: edit its prompt "
                         "(e.g. prompt[witt.GEN]) before generating")
 
@@ -447,8 +516,21 @@ class Generation(Root):
         return self._replay[chained][P - 1:P - 1 + n][-1].logits.next_logprob()
 
     def __repr__(self) -> str:
-        n = f"up to {self.max_new_tokens}" if self._count is None else self._count
-        return f"Generation({self._label()}, {n} tokens @v{self.version})"
+        """Shown, it is its text: looking at it runs it."""
+        if self._model._busy:                          # (in a monitor's callback nothing can run)
+            return f"Generation({self._label()} @v{self.version}, running)"
+        return f"Generation({self._label()} @v{self.version}, {self._tokens} tokens: {self.text!r})"
+
+
+def _warn_out_of_reach(prompt: Prompt, end: int) -> None:
+    """An edit of single tokens past the last one a generation's run computes
+    (``end``) does nothing there: say so."""
+    for i, patch in enumerate(prompt._ir_prompt.patches):
+        s = patch.region.tokens
+        first = s.i if isinstance(s, ir.Index) else min(s.items) if isinstance(s, ir.Items) and s.items else 0
+        if first >= end:
+            warnings.warn(f"{prompt.edits[i]!r} changes nothing here: the prompt has {len(prompt)} tokens, "
+                          f"and this generation's run ends at token {end - 1}", stacklevel=4)
 
 
 def _stop_ids(model, stop) -> Tuple[int, ...]:
@@ -479,5 +561,5 @@ class _Replay(Prompt):
     def __len__(self) -> int:
         return len(self._ir_prompt)
 
-    def _write(self, loc, op, value, scale):
+    def _patch(self, loc, op, value, scale):
         raise TypeError("a replay is read-only")

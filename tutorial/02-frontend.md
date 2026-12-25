@@ -1,6 +1,6 @@
 # A02 · The front end: activations as tensors, edits, versions
 
-**Time** 3-4 h · **Track** CPU · **Parts** read, rebuild 4 functions, extend: `Prompt.find`
+**Time** 3-4 h · **Track** CPU · **Parts** read, rebuild 5 functions
 
 **Begin** with `python3 tutorial/assign.py start A02`, from `engine-neutral`. It blanks the functions you will rebuild, so the reading below shows you their contracts (signatures and docstrings) and not their answers.
 
@@ -38,15 +38,19 @@ nothing else edits.
 3. `witt/frontend/address.py`: `Location` (`depth`, `read`, `node`, `narrow`),
    the refs it makes (`address_at`, `place`), binding (`bind`, `bind_next`,
    `module`), `view` / `_join` / `advance` (what is a "family"?), `edit`,
-   `assign` and `is_current` (what problem does `p[...].resid_post += v`
+   `assign` and `handed_back` (what problem does `p[...].resid_post += v`
    pose?), then `narrower` and `stacked` (a place with `_why` set: what can
-   it still do?). Back in `ref.py`: `_make_view`,
-   `_apply_inplace`, `_through` and `_write_through`: how `x.T[0] = 0` edits
-   the activation `x` is a view of (what tells `infer` that `x.T` is a view?).
+   it still do?). Back in `ref.py`: `_make_view`, `_apply_inplace`, `_setitem`
+   and `_assigned` (what tells `infer` that `x.T` is a view?); then
+   `witt/frontend/inplace.py`: how `x.T[0] = 0` and `x[..., [5, 9]] *= 2` become
+   one edit of the activation, and why its value is made by running the line on
+   a plain tensor.
 4. `witt/frontend/roots.py`: `Root` (the ref of depth 0; `_bind` binds
-   tokens), `Prompt` (`_token_selector`, `_write`,
+   tokens), `Prompt` (`_token_selector`, `_patch`,
    `_keep`, `clone`, `step`), `Generation` (its token axis, and when its length
-   is known; `logprob` and `_Replay`), `Span`.
+   is known; `logprob` and `_Replay`), `Span`. Then `words.py`: tokens as the
+   text they are (`spell`: what does it do with a character that is split over
+   several tokens?), and the text of a hidden state (`likely`).
 5. `witt/frontend/pushdown.py` (only skim: A06 returns to it), `group.py` and
    `chat.py` (spans from character offsets; `_find`: why is the template run a
    second time, with marks in place of the messages?).
@@ -92,14 +96,14 @@ torch.nn.Parameter(h.cpu())           # code that needs a real tensor takes the 
    refuse `h`, and what do you give them instead?
 5. `Generation.__len__` is `max_new_tokens - 1`. Why not `max_new_tokens`?
 
-## Part 1: rebuild
+## Rebuild
 
 ```bash
 python3 tutorial/assign.py start A02
 ```
 
-blanks `address.bind_next`, `Location.narrow`, `ref.record` and
-`Prompt._token_selector`. Notes:
+blanks `address.bind_next`, `Location.narrow`, `ref.record`,
+`Prompt._token_selector` and `words.find`. Notes:
 
 * `bind_next(pre, key)` takes an address's `Location` (tokens bound by the
   root, perhaps layers) one axis further: layers give another address
@@ -121,33 +125,14 @@ blanks `address.bind_next`, `Location.narrow`, `ref.record` and
   `_DataDependent` means compute now.
 * `_token_selector` resolves `witt.GEN`, `witt.ALL`, spans and Python slices
   against the prompt's length (no steps).
+* `words.find` is what `p["Eiffel Tower"]` and `p.find(...)` search with:
+  people name tokens by their text far more often than by number. It returns
+  every run of tokens the words are; its callers say what to do with none or
+  several (`words.not_there`, `words.several`). "is" is found where it is a
+  word, not at the end of "This"; a part of a word only when it is nowhere a
+  word by itself. Why does it work on characters (`Spelled.places`) and not
+  look for `tokenizer.encode(words)` among the prompt's tokens?
 
 ```bash
 python3 tutorial/assign.py check A02
 ```
-
-## Part 2: extend with `Prompt.find(text, occurrence=0) -> Span`
-
-Spec and acceptance tests: `tests/tutorial/test_a02_find.py`. Researchers
-address tokens by their text ("the tokens of *Eiffel Tower*") far more often
-than by index. Chats already find message spans from the tokenizer's
-character offsets (`chat.py`, with `Span.covering`); generalize that to any
-prompt with text.
-
-Decide before coding:
-
-* A prompt may have been tokenized with or without special tokens. How do you
-  get offsets that match its `token_ids` exactly, and what do you do when no
-  tokenization does?
-* A Chat is a Prompt. What must `find` do so that it works on chats with no
-  extra code?
-
-```bash
-python3 tutorial/assign.py check A02 --all
-```
-
-## Going further
-
-`Span` is a plain selector; `Chat` spans carry role labels. Sketch (no code)
-how `witt.monitor`'s text trigger (A12) and `Prompt.find` could share one
-"text → token span" function, and what each needs that the other does not.

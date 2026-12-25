@@ -6,9 +6,9 @@ for it: which of these vectors are not kept, keep these, give me those. It
 knows nothing of prompts, edits or generations: whoever calls it has worked
 the index out (``witt.sheet``).
 
-    blank(label, ck, tokens)            which of them are not kept
-    fill(label, ck, tokens, vectors)    keep them
-    read(label, ck, tokens)             the vectors, from what is kept
+    blank(label, keys, tokens)          which of them are not kept
+    fill(label, keys, tokens, vectors)  keep them
+    read(label, keys, tokens)           the vectors, from what is kept
     copy(src, dst, wanted)              dst gets src's index, the lines wanted; the vectors are shared
     drop(number)                        everything kept under a number goes
 
@@ -19,54 +19,65 @@ the token, and last the time: which edit's version of that unit, in the order
 the edits were written (0: the version no edit has reached, which is what a
 hidden state is until an edit reaches it). ``label`` carries the first and the
 last: (number, time). A vector kept for a time is that unit's value for that
-time, always: a unit can have several, one a time.
+time, always: a unit can have several, one a time. The layers of one read are
+asked for, filed and given back in one call (``keys``: one for each).
 
 **The layout** follows the index. There is one item for a number, layer and
 module: a table with a line for each kept vector, indexed by token and, for
 one token, by time, the newest first (``Table``). Only tokens that were asked
-for have a line. The vectors of one time are held together in one tensor, next
-to the sorted list of their tokens (``Capture``).
+for have a line. The vectors themselves stay as they came: what a read
+returned, at one layer or at several, is one tensor, next to the sorted list
+of its tokens (``Capture``), and the tables point into it.
 
-**Part of a vector** (a feature slice) is kept as that part when it is all that
-was read; when the whole vector is kept, the part is taken from it.
+**Part of a vector** (a feature slice), or what a read was reduced to (a few of
+its numbers, a projection), is kept as that when it is all that was read; when
+the whole vector is kept, the part is taken from it, or computed from it.
 
 **Shared vectors.** ``copy`` gives one number the index of another (a clone
 and its parent): new lines, pointing at the same tensors. A tensor is never
 changed once it is kept, so sharing is safe; adding tokens to a version makes
 that version a tensor of its own, and leaves the other index as it was. A
 tensor is counted once towards the size, and goes when the last line pointing
-at it does.
+into it does.
 
 **Size.** What is kept under a number is dropped when told (``drop``). And,
-least recently used first, when the store is over its limit. A dropped vector
-is blank again.
+least recently used first, when the store is over its limit: what came in one
+tensor is used, and dropped, at once. A dropped vector is blank again.
 """
 from __future__ import annotations
 
+import functools
 from collections import OrderedDict
-from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Tuple
+from dataclasses import dataclass, field
+from itertools import groupby
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
 from .compile import CaptureKey
 from .core.sites import ModelSpec
 from .errors import CompileError
+from .transforms import apply
 from .wire import Positions, keep_latest
 
 # ---------------------------------------------------------------------------
-# Entries of one layer and module
+# What a read returned
 # ---------------------------------------------------------------------------
 
-@dataclass
+@dataclass(eq=False)
 class Capture:
-    """Entries of one layer and module: one row a token, at sorted absolute
-    positions. Only the tokens that were asked for have a row."""
+    """What a read returned: one row a token, at sorted absolute positions; of
+    several layers, (layers, tokens, width). Only the tokens that were asked for
+    have a row."""
 
     positions: torch.Tensor
     rows: torch.Tensor
     _index: Optional[Dict[int, int]] = None      # position -> row, built on first use
     _span: Optional[Tuple[int, int, bool]] = None
+    #: in the store: how many versions are in it (one a number, layer, module and
+    #: time), and which: number -> [(keys, time)]
+    versions: int = 0
+    under: Dict[int, List[Tuple[Sequence[CaptureKey], int]]] = field(default_factory=dict)
 
     def index(self) -> Dict[int, int]:
         if self._index is None:
@@ -119,34 +130,47 @@ def _lacks(c: Capture, pos: Positions) -> Optional[Positions]:
     return _positions([t for t in want if t not in have])
 
 
-def _select(c: Capture, pos: Positions, what: str) -> torch.Tensor:
-    """A capture's rows at ``pos``, in the order ``pos`` gives them."""
-    have_pos, have = c.positions, c.rows
-    n = have_pos.numel()
-    if pos.is_explicit and pos.count <= 64:        # a few positions: no tensor search
-        want = pos.items.tolist()
-        index = c.index()
-        rows = [index.get(p, -1) for p in want]
+def _select(c: Capture, pos: Positions, what, layers: Union[None, int, slice] = None) -> torch.Tensor:
+    """A capture's rows at ``pos``, in the order ``pos`` gives them (``layers``:
+    at these of its layers). A view of them where they are consecutive."""
+    have, at = c.rows if layers is None else c.rows[layers], _find(c, pos, what)
+    if isinstance(at, torch.Tensor):
+        return have.index_select(-2, at.to(have.device))
+    a, b = at
+    return have if b - a == have.shape[-2] else have[..., a:b, :]
+
+
+def _find(c: Capture, pos: Positions, what) -> Union[Tuple[int, int], torch.Tensor]:
+    """Which rows of a capture ``pos`` are: (first, end) when they are consecutive, else their numbers."""
+    n = c.positions.numel()
+    first, last, dense = c.span() if n else (pos.first, pos.first - 1, True)
+    if not pos.is_explicit:
+        a, b = pos.start, max(pos.start, last + 1) if pos.stop is None else pos.stop
+        if a == b or (dense and first <= a and b <= last + 1):
+            return (a - first, b - first) if a < b else (0, 0)
+        want = torch.arange(a, b)
+    elif pos.count <= 64:                          # a few positions: no tensor search
+        items = pos.items.tolist()
+        if dense:
+            rows = [p - first if p <= last else -1 for p in items]
+        else:
+            index = c.index()
+            rows = [index.get(p, -1) for p in items]
         if min(rows) < 0:
-            raise _not_computed(what, [p for p, r in zip(want, rows) if r < 0])
-        if len(rows) == 1:
-            return have[rows[0]:rows[0] + 1]
-        return have.index_select(0, torch.tensor(rows, device=have.device))
-    if pos.is_explicit:
-        want = pos.items
+            raise _not_computed(what, [p for p, r in zip(items, rows) if r < 0])
+        if all(b == a + 1 for a, b in zip(rows, rows[1:])):
+            return rows[0], rows[-1] + 1
+        return torch.tensor(rows)
     else:
-        stop = pos.stop if pos.stop is not None else (int(have_pos[-1]) + 1 if n else pos.start)
-        if n and n == stop - pos.start and int(have_pos[0]) == pos.start and int(have_pos[-1]) == stop - 1:
-            return have                            # the capture is exactly this range: no copy
-        want = torch.arange(pos.start, stop)
-    idx = torch.searchsorted(have_pos, want)
-    ok = ((idx < n) & (have_pos[idx.clamp(max=n - 1)] == want)) if n else torch.zeros_like(want, dtype=torch.bool)
+        want = pos.items
+    idx = torch.searchsorted(c.positions, want)
+    ok = ((idx < n) & (c.positions[idx.clamp(max=n - 1)] == want)) if n else torch.zeros_like(want, dtype=torch.bool)
     if not bool(ok.all()):
         raise _not_computed(what, want[~ok].tolist())
-    return have.index_select(0, idx.to(have.device))
+    return idx
 
 
-def _not_computed(what: str, missing: List[int]) -> CompileError:
+def _not_computed(what, missing: List[int]) -> CompileError:
     return CompileError(f"{what} was not computed at positions {missing[:8]} "
                         "(beyond the run, or never captured)")
 
@@ -168,162 +192,205 @@ def _empty(spec: ModelSpec, ck: CaptureKey, keys: Optional[int]) -> Capture:
 Label = Tuple[int, int]
 
 
-def _whole(ck: CaptureKey) -> Optional[CaptureKey]:
-    """The key of the whole vector a feature slice is part of; None when
-    ``ck`` is not a plain slice."""
-    if ck.cols is None or ck.transform is not None or ck.grad:
+def whole(ck: CaptureKey) -> Optional[CaptureKey]:
+    """The key of the vector that ``ck`` is a slice or a reduction of; None when
+    it is the vector itself, or takes more than that (``Transform.of_vector``)."""
+    t = ck.transform
+    if ck.grad or (t is None and ck.cols is None) or (t is not None and not t.of_vector):
         return None
-    return ck._replace(cols=None)
+    return ck._replace(cols=None, transform=None)
+
+
+def _derive(ck: CaptureKey, rows: torch.Tensor) -> torch.Tensor:
+    """What ``ck`` reads, from the whole vectors."""
+    if ck.cols is not None:
+        rows = rows[:, ck.cols[0]:ck.cols[1]]
+    t = ck.transform
+    if t is None:
+        return rows
+    return apply(t, rows, args=[None if a is None else a.to(rows.device) for a in t.tensors()])
 
 
 class Table:
     """The kept vectors of one number, layer and module. As an index it is
     sorted by token and, for one token, by time, the newest first (``lines``).
-    The vectors of one time are held together, each version a ``Capture``:
-    adding to a version, or dropping one, leaves the others untouched (one
-    tensor for all of them would be copied whole at every edit of a sweep)."""
+    The vectors of one time are held together: a version is a capture, and
+    which of its layers this one is. Adding to a version, or dropping one,
+    leaves the others untouched (one tensor for all of them would be copied
+    whole at every edit of a sweep)."""
 
     __slots__ = ("versions",)
 
-    def __init__(self):
-        self.versions: Dict[int, Capture] = {}           # time -> its tokens and vectors
-
-    def of(self, time: int) -> Optional[Capture]:
-        return self.versions.get(time)
-
-    def add(self, time: int, positions: torch.Tensor, rows: torch.Tensor):
-        """Vectors for ``time`` at ``positions``. Returns (the tensor the
-        version held before, or None; the tensor it holds now). What is kept
-        stays as it is: a token given again keeps its first vector. The tensor
-        held before is not changed (another index may point at it)."""
-        c = self.versions.get(time)
-        if c is None:
-            self.versions[time] = Capture(positions, rows)
-            return None, rows
-        old = c.rows
-        c.positions, c.rows = keep_latest(torch.cat([positions, c.positions]),
-                                          torch.cat([rows.to(old.dtype), old]))
-        c._index = c._span = None
-        return old, c.rows
+    def __init__(self) -> None:
+        self.versions: Dict[int, Tuple[Capture, int]] = {}      # time -> its tokens and vectors
 
     def lines(self) -> List[Tuple[int, int]]:
         """The index, as it is ordered: (token, time), by token, and for one
         token the newest first."""
-        return sorted(((t, time) for time, c in self.versions.items() for t in c.positions.tolist()),
+        return sorted(((t, time) for time, (c, _) in self.versions.items() for t in c.positions.tolist()),
                       key=lambda line: (line[0], -line[1]))
 
     def vector(self, token: int, time: int) -> torch.Tensor:
-        c = self.versions[time]
-        return c.rows[c.index()[token]]
+        c, layer = self.versions[time]
+        return c.rows[layer, c.index()[token]]
+
+
+Version = Optional[Tuple[Capture, int]]
+
+
+def _version(tables: Dict[CaptureKey, Table], ck: Optional[CaptureKey], time: int) -> Version:
+    t = tables.get(ck)
+    return None if t is None else t.versions.get(time)
+
+
+def _in_one(found: Sequence[Version]) -> Optional[Tuple[Capture, slice]]:
+    """The capture all of these are in, one layer after another; None when they are not."""
+    if found[0] is None:
+        return None
+    c, first = found[0]
+    for i, v in enumerate(found):
+        if v is None or v[0] is not c or v[1] != first + i:
+            return None
+    return c, slice(first, first + len(found))
 
 
 class Store:
     def __init__(self, spec: ModelSpec, limit: int = 4 << 30):
         self.spec = spec
         self.limit = limit                               # bytes of vectors kept between calls
-        self.nbytes = 0                                  # each tensor once, however many lines point at it
-        #: (number, capture key) -> the table of its kept vectors
-        self._blocks: Dict[tuple, Table] = {}
-        #: (number, capture key, time): the versions kept, least recently used first
-        self._used: "OrderedDict[tuple, None]" = OrderedDict()
-        self._owned: Dict[int, set] = {}                 # a number -> its versions
-        self._held: Dict[int, int] = {}                  # a tensor of vectors (its id) -> the versions holding it
+        self.nbytes = 0                                  # each tensor once, however many lines point into it
+        #: a number -> layer and module (a capture key) -> the table of its kept vectors
+        self._tables: Dict[int, Dict[CaptureKey, Table]] = {}
+        #: the captures the tables point into, least recently used first
+        self._used: "OrderedDict[Capture, None]" = OrderedDict()
 
     def __len__(self) -> int:
         """How many versions (one a number, layer, module, part and time) are kept."""
-        return len(self._used)
+        return sum(c.versions for c in self._used)
 
-    # -- tensors, counted once -------------------------------------------------------------
-    def _hold(self, rows: torch.Tensor) -> None:
-        n = self._held.get(id(rows), 0)
-        if not n:
-            self.nbytes += _nbytes(rows)
-        self._held[id(rows)] = n + 1
+    def holds(self, number: int) -> bool:
+        """Whether anything is kept under a number."""
+        return number in self._tables
 
-    def _let_go(self, rows: torch.Tensor) -> None:
-        n = self._held[id(rows)] - 1
-        if n:
-            self._held[id(rows)] = n
-        else:
-            del self._held[id(rows)]
-            self.nbytes -= _nbytes(rows)
+    # -- captures, counted once ------------------------------------------------------------
+    def _hold(self, c: Capture, number: int, keys: Sequence[CaptureKey], time: int) -> None:
+        """Versions of these keys are in a capture: the newest in the order of use."""
+        if not c.versions:
+            self.nbytes += _nbytes(c.rows)
+        c.versions += len(keys)
+        c.under.setdefault(number, []).append((keys, time))
+        self._used[c] = None
+        self._used.move_to_end(c)
+
+    def _let_go(self, c: Capture, versions: int = 1) -> None:
+        c.versions -= versions
+        if not c.versions:
+            del self._used[c]
+            self.nbytes -= _nbytes(c.rows)
 
     # -- blank, fill, read ---------------------------------------------------------------
-    def _version(self, number: int, ck: CaptureKey, time: int) -> Optional[Capture]:
-        t = self._blocks.get((number, ck))
-        return None if t is None else t.versions.get(time)
+    # ``keys``: what one read captures, at each of its layers.
 
-    def blank(self, label: Label, ck: CaptureKey, need: Positions) -> Optional[Positions]:
-        """The tokens of ``need`` (bounded) that have no vector; None when all have."""
+    def blank(self, label: Label, keys: Sequence[CaptureKey], need: Positions) -> Dict[CaptureKey, Positions]:
+        """The tokens of ``need`` (bounded) that have no vector, at each of
+        ``keys`` that lacks some."""
         number, time = label
-        c = self._version(number, ck, time)
-        lacking = need if c is None else _lacks(c, need)
-        if lacking is not None and ck.cols is not None:
-            whole = _whole(ck)
-            if whole is not None:
-                c = self._version(number, whole, time)
-                if c is not None:                        # part of a vector that is kept whole
-                    lacking = _lacks(c, lacking)
-        return lacking
+        tables = self._tables.get(number)
+        if tables is None:
+            return dict.fromkeys(keys, need)
+        out: Dict[CaptureKey, Positions] = {}
+        part, seen, lacks = whole(keys[0]) is not None, None, None
+        for ck in keys:
+            lacking, v = need, _version(tables, ck, time)
+            if v is not None:
+                if v[0] is not seen:                     # as a rule the layer before was in the same
+                    seen, lacks = v[0], _lacks(v[0], need)
+                lacking = lacks
+            if part and lacking is not None:             # part of a vector that is kept whole
+                v = _version(tables, whole(ck), time)
+                lacking = lacking if v is None else _lacks(v[0], lacking)
+            if lacking is not None:
+                out[ck] = lacking
+        return out
 
-    def fill(self, label: Label, ck: CaptureKey, positions: torch.Tensor, rows: torch.Tensor) -> None:
-        """Keep vectors: ``rows``, one a token, at ascending ``positions``."""
+    def fill(self, label: Label, keys: Sequence[CaptureKey], positions: torch.Tensor, rows: torch.Tensor) -> None:
+        """Keep vectors: (layers, tokens, width), at each of ``keys`` one for each
+        of the ascending ``positions``, in memory of their own. What is kept
+        stays as it is: a token given again keeps its first vector, and a tensor
+        that is replaced is not changed (another index may point into it)."""
         if positions.numel() == 0:
             return
         number, time = label
-        t = self._blocks.get((number, ck))
-        if t is None:
-            t = self._blocks[(number, ck)] = Table()
-        old, new = t.add(time, positions, rows)
-        self._hold(new)
-        if old is not None:                              # the version was there: more of its tokens
-            self._let_go(old)
-            self._used.move_to_end((number, ck, time))
-            return
-        vk = (number, ck, time)
-        self._used[vk] = None                            # the newest: last in the order of use
-        mine = self._owned.get(number)
-        if mine is None:
-            self._owned[number] = {vk}
-        else:
-            mine.add(vk)
+        tables = self._tables.setdefault(number, {})
+        mine, was = [], []
+        for i, ck in enumerate(keys):
+            t = tables.get(ck)
+            if t is None:
+                t = tables[ck] = Table()
+            v = t.versions.get(time)
+            mine.append(t)
+            was.append(None if v is None else (v[0], v[1] - i))
+        # Layers in the same case stay together: as a rule all, and nothing was there.
+        for old, layers in groupby(range(len(keys)), key=was.__getitem__):
+            layers = list(layers)
+            a, b = layers[0], layers[-1] + 1
+            new = Capture(positions, rows if b - a == len(keys) else rows[a:b].clone())
+            if old is not None:                          # more tokens of versions that were there
+                c, shift = old
+                kept = c.rows[a + shift:b + shift]
+                new = Capture(*keep_latest(torch.cat([positions, c.positions]),
+                                           torch.cat([new.rows.to(kept.dtype), kept], dim=1)))
+            for i in layers:
+                mine[i].versions[time] = (new, i - a)
+            self._hold(new, number, keys if b - a == len(keys) else keys[a:b], time)
+            if old is not None:
+                self._let_go(c, b - a)
 
-    def read(self, label: Label, ck: CaptureKey, pos: Positions, what: str) -> torch.Tensor:
-        """The vectors at ``pos`` (bounded), one row each, in ``pos``'s order."""
+    def read(self, label: Label, keys: Sequence[CaptureKey], pos: Positions, what) -> torch.Tensor:
+        """The vectors at ``pos`` (bounded), in ``pos``'s order: (layers, tokens,
+        width). Where they are consecutive, a view of what is kept: to look at,
+        not to change."""
         number, time = label
-        c = self._version(number, ck, time)
-        if ck.cols is not None:
-            whole = _whole(ck)
-            if whole is not None:
-                w = self._version(number, whole, time)
-                if w is not None:
-                    return self._part(label, ck, c, w, pos, what)
-        if c is None:
-            raise _not_computed(what, _items(pos))
-        self._used.move_to_end((number, ck, time))
-        return _select(c, pos, what)
+        tables, part = self._tables.get(number, {}), whole(keys[0]) is not None
+        found = [_version(tables, ck, time) for ck in keys]
+        one = _in_one(found)
+        if one is not None and (not part or _lacks(one[0], pos) is None):
+            self._used.move_to_end(one[0])
+            return _select(one[0], pos, what, one[1])
+        if part and not any(found):
+            one = _in_one([_version(tables, whole(ck), time) for ck in keys])
+            if one is not None:
+                self._used.move_to_end(one[0])
+                rows = _select(one[0], pos, what, one[1])
+                return _derive(keys[0], rows.flatten(0, 1)).unflatten(0, rows.shape[:2])
+        each = [self._layer(tables, ck, time, v, pos, what) for ck, v in zip(keys, found)]
+        dtype = functools.reduce(torch.promote_types, [x.dtype for x in each])
+        return torch.stack([x.to(dtype) for x in each])
 
-    def _part(self, label: Label, ck: CaptureKey, c: Optional[Capture], w: Capture,
-              pos: Positions, what: str) -> torch.Tensor:
-        """A feature slice at ``pos``: from where it is kept as a part, and
-        from the whole vector where that is kept."""
-        (number, time), (a, b) = label, ck.cols
-        lacking = pos if c is None else _lacks(c, pos)
-        if lacking is None:
-            self._used.move_to_end((number, ck, time))
-            return _select(c, pos, what)
-        self._used.move_to_end((number, _whole(ck), time))
-        if c is None or lacking.count == pos.count:
-            return _select(w, pos, what)[:, a:b]
-        self._used.move_to_end((number, ck, time))
-        have = c.index()
+    def _layer(self, tables: Dict[CaptureKey, Table], ck: CaptureKey, time: int, v: Version,
+               pos: Positions, what) -> torch.Tensor:
+        """The vectors of one layer. Part of a vector: from where it is kept as a
+        part, and from the whole vector where that is kept."""
+        w = _version(tables, whole(ck), time)
+        lacking = pos if v is None else None if w is None else _lacks(v[0], pos)
+        if w is None and v is None:
+            raise _not_computed(what, _items(pos))
+        if v is not None:
+            self._used.move_to_end(v[0])
+            if lacking is None:
+                return _select(v[0], pos, what, v[1])
+        self._used.move_to_end(w[0])
+        if lacking.count == pos.count:
+            return _derive(ck, _select(w[0], pos, what, w[1]))
+        have = v[0].index()
         items = _items(pos)
         mine = [j for j, x in enumerate(items) if x in have]
         rest = [j for j, x in enumerate(items) if x not in have]
-        part = _select(c, Positions.list([items[j] for j in mine]), what)
+        part = _select(v[0], Positions.list([items[j] for j in mine]), what, v[1])
         out = part.new_empty((len(items), part.shape[1]))
         out[torch.tensor(mine)] = part
-        out[torch.tensor(rest)] = _select(w, Positions.list([items[j] for j in rest]), what)[:, a:b].to(part.dtype)
+        out[torch.tensor(rest)] = _derive(ck, _select(w[0], Positions.list([items[j] for j in rest]),
+                                                      what, w[1])).to(part.dtype)
         return out
 
     # -- one index from another ------------------------------------------------------------
@@ -335,60 +402,55 @@ class Store:
         for one that is not. Nothing is copied but the index, except where
         ``dst`` gets a part of a version, or adds it to one it has: those are
         vectors of its own. What ``dst`` already has stays."""
-        blocks, used = self._blocks, self._used
-        for _, ck, was in list(self._owned.get(src, ())):
-            want = wanted(ck, was)
-            if want is None:
-                continue
-            time, end = want
-            c = blocks[(src, ck)].versions[was]
-            t = blocks.get((dst, ck))
-            if end is not None:                          # its first tokens
-                n = c.positions.numel()
-                k = int(torch.searchsorted(c.positions, end))
-                if k < n or (t is not None and time in t.versions):
-                    if k:
-                        self.fill((dst, time), ck, c.positions[:k].clone(), c.rows[:k].clone())
+        for ck, table in self._tables.get(src, {}).items():
+            for was, (c, layer) in table.versions.items():
+                want = wanted(ck, was)
+                if want is None:
                     continue
-            if t is None:
-                t = blocks[(dst, ck)] = Table()
-            elif time in t.versions:
-                continue
-            t.versions[time] = Capture(c.positions, c.rows)
-            self._hold(c.rows)
-            vk = (dst, ck, time)
-            used[vk] = None
-            self._owned.setdefault(dst, set()).add(vk)
+                time, end = want
+                tables = self._tables.setdefault(dst, {})
+                there = _version(tables, ck, time) is not None
+                if end is not None:                      # its first tokens
+                    k = int(torch.searchsorted(c.positions, end))
+                    if k < c.positions.numel() or there:
+                        self.fill((dst, time), (ck,), c.positions[:k].clone(), c.rows[layer:layer + 1, :k].clone())
+                        continue
+                if not there:
+                    tables.setdefault(ck, Table()).versions[time] = (c, layer)
+                    self._hold(c, dst, (ck,), time)
+        if not self._tables.get(dst, True):
+            del self._tables[dst]                        # nothing was wanted
 
     # -- size --------------------------------------------------------------------------
     def drop(self, number: int) -> None:
         """Drop what is kept under a number."""
-        for vk in list(self._owned.get(number, ())):
-            self._remove(vk)
+        for t in self._tables.pop(number, {}).values():
+            for c, _ in t.versions.values():
+                c.under.pop(number, None)
+                self._let_go(c)
 
     def evict(self) -> None:
-        """Drop the least recently used versions until the store is within its
-        limit (the most recent one always stays). A version whose vectors
-        another index also points at frees nothing by going."""
+        """Drop the least recently used captures until the store is within its
+        limit (the most recent one always stays)."""
         while self.nbytes > self.limit and len(self._used) > 1:
             self._remove(next(iter(self._used)))
 
     def clear(self) -> None:
         """Drop every vector."""
-        for vk in list(self._used):
-            self._remove(vk)
+        for c in list(self._used):
+            self._remove(c)
 
-    def _remove(self, vk: tuple) -> None:
-        if vk not in self._used:
-            return
-        del self._used[vk]
-        number, ck, time = vk
-        t = self._blocks[(number, ck)]
-        self._let_go(t.versions.pop(time).rows)
-        if not t.versions:
-            del self._blocks[(number, ck)]
-        mine = self._owned.get(number)
-        if mine is not None:
-            mine.discard(vk)
-            if not mine:
-                del self._owned[number]
+    def _remove(self, c: Capture) -> None:
+        """Drop a capture: every version that is in it, whoever's."""
+        for number, filed in c.under.items():
+            tables = self._tables.get(number, {})
+            for keys, time in filed:
+                for ck in keys:
+                    v = _version(tables, ck, time)
+                    if v is not None and v[0] is c:      # not replaced since
+                        del tables[ck].versions[time]
+                        if not tables[ck].versions:
+                            del tables[ck]
+                            if not tables:
+                                del self._tables[number]
+        self._let_go(c, c.versions)

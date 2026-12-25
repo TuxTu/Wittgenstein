@@ -24,11 +24,11 @@ decode throughput.
 3. Down the stack: `WireRead.live` and `wire.TOKENS`; `compile.lower(live=)`;
    `execute.LiveReads` and `_run_stage`; `backends/base.py` (`on_rows`);
    torch `_hand_over` and `Forward.collect`; reference `execute`; serving
-   `begin_forward` (the token copy), `end_forward` / `_live_rows`, `LiveStream`,
-   `store.put_events` / `take_events`, `client.LiveReader`.
+   `begin_forward` (the token copy), `end_forward`, `Sender`,
+   `Store.put_events` / `Store.take`, `client.Arrivals`.
 4. `witt/frontend/model.py`: `DELIVERING` and the lock. Why can a callback not
    call `witt.compute`?
-5. `docs/sglang-integration.md` §7, the monitoring performance table, and
+5. `docs/performance.md` §4, what monitoring costs, and
    `scripts/bench_monitor.py`.
 
 ## Try it
@@ -50,12 +50,12 @@ for ev in witt.monitor(g, when=lambda ev: ev.step % 3 == 0, h=g[:][2].resid_post
 3. On SGLang, which thread runs `_deliver`, and which runs the model? What
    keeps a slow callback from slowing generation, and what happens to events
    when it is slow anyway?
-4. `docs/sglang-integration.md` (the "Live reads" bullet of §3, and the notes
-   under §7's monitoring table) describes how live rows leave the GPU: no
+4. `docs/sglang-integration.md` (the "Live reads" bullet of §3, and the last
+   bullet of §7) describes how live rows leave the GPU: no
    index tensor goes to the device, and the store is written by a background
    thread. Say what each design avoids, in terms of what the GPU stream and the
    engine's Python thread would otherwise wait for. (A first version that did
-   both made graph-resident decode almost twice as slow.)
+   both made decoding in a recorded graph almost twice as slow.)
 5. A text trigger decodes a window of the last tokens, not all of them. Why is
    a window needed, why can't the text's own tokenization (`encode(text)`) size
    it, and how does `_trigger` size it instead?

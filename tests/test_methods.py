@@ -1,4 +1,6 @@
 """Research methods against their definitions, written out by hand."""
+import threading
+
 import pytest
 import torch
 
@@ -91,6 +93,17 @@ def test_collect_streams_shards_with_offsets(m, tmp_path):
         # sums in another order, a few 1e-5 apart in fp32.
         assert torch.allclose(shard["h"][off[i]:off[i + 1]], want, atol=1e-4, rtol=1e-4)
         assert torch.allclose(shard["proj"][off[i]:off[i + 1]], want @ basis.T, atol=5e-4)
+
+
+@pytest.mark.parametrize("bad", [0, 1, 2])
+def test_a_shard_that_cannot_be_written_stops_the_collection(m, bad, tmp_path):
+    """A shard is written while the next batch is computed: what goes wrong is raised
+    all the same, also for the last one."""
+    from safetensors import SafetensorError
+    (tmp_path / f"shard-{bad:05d}.safetensors").mkdir()          # in its way
+    with pytest.raises(SafetensorError):
+        collect(m, ["one", "two", "three"], {"h": lambda p: p[-1][0].resid_post}, str(tmp_path), batch=1)
+    assert not [t for t in threading.enumerate() if t.name == "witt-save"]
 
 
 def test_path_patching_is_its_definition(m):

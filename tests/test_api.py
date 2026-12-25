@@ -160,6 +160,34 @@ def test_cpu_defaults_to_float32(model_name):
     assert "engine" in str(__import__("inspect").signature(witt.load)) and "dtype" in witt.load.__doc__
 
 
+def test_a_dtype_by_its_name(model_name):
+    m = witt.load(model_name, device="cpu", dtype="bfloat16", grad_dtype="torch.float32")
+    assert m.dtype == torch.bfloat16 and m.prompt([1, 2])[0][0].resid_post.cpu().dtype == torch.bfloat16
+    with pytest.raises(ValueError, match="no dtype 'float31'; a model runs in 'float32'"):
+        witt.load(model_name, device="cpu", dtype="float31")
+
+
+def test_a_serving_engine_runs_in_the_precision_asked_for_or_refuses(monkeypatch, model_name):
+    """float32 used to be dropped on the way: the engine ran in the checkpoint's
+    own precision, and its results were labelled float32."""
+    import witt.backends as backends
+    told = []
+
+    def stand_in(name):
+        real = serving_engine(name)
+        return type(name, (), dict(DTYPES=real.DTYPES, MEMORY_SAVER=real.MEMORY_SAVER,
+                                   __init__=lambda self, path, dtype, **kw: told.append((name, dtype))))
+    serving_engine = backends.serving_engine
+    monkeypatch.setattr(backends, "serving_engine", stand_in)
+    for engine, dtype in (("sglang", torch.bfloat16), ("sglang", torch.float16), ("vllm", torch.float32)):
+        backends.open_backends(model_name, engine=engine, dtype=dtype, device="cuda")
+    assert told == [("sglang", "bfloat16"), ("sglang", "float16"), ("vllm", "float32")]
+    for engine, dtype in (("sglang", torch.float32), ("vllm", torch.float64)):
+        with pytest.raises(ValueError, match=f"{engine} runs in bfloat16 or float16.*not in float(32|64)"):
+            backends.open_backends(model_name, engine=engine, dtype=dtype, device="cuda")
+    assert len(told) == 3                                        # refused before anything started
+
+
 def test_a_prompt_read_does_not_depend_on_what_runs_with_it(fm):
     p = prompt(fm)
     g = p.generate(3)
@@ -169,9 +197,9 @@ def test_a_prompt_read_does_not_depend_on_what_runs_with_it(fm):
     together, gen = witt.compute(q[witt.ALL][1].resid_post, h[:][1].resid_post)
     assert alone.shape == together.shape == (len(p), fm.d_model) and gen.shape == (2, fm.d_model)
     assert torch.allclose(alone, together, atol=1e-5)
-    with pytest.raises(witt.CompileError, match="through the generation"):
+    with pytest.raises(witt.CompileError, match="read them in the generation"):
         p[witt.GEN][1].resid_post.shape                      # positions that do not exist yet
-    with pytest.raises(witt.CompileError, match="through the generation"):
+    with pytest.raises(witt.CompileError, match="read them in the generation"):
         witt.compute(p[witt.GEN][1].resid_post)
     witt.compute(g[:][2].resid_post)                         # a kept generation, then more reads of it
     a, b = witt.compute(p[witt.ALL][2].resid_post, g[:][2].resid_post)

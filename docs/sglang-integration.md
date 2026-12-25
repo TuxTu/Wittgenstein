@@ -25,8 +25,8 @@ witt = "witt.backends.sglang.plugin:register"
 | `model_executor.model_runner.ModelRunner.forward` | open and close the per-forward context |
 | `layers.layer_boundary.stage.StageBoundary.prepare` | `embed`, `resid_mid`, `resid_post`, `attn_out`, `mlp_out` |
 | `layers.layer_boundary.residual.batch.final_norm` | the last layer's `mlp_out` and `resid_post`, plus `final_norm` |
-| `…runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.can_run_graph` | keep the graph for graph-resident programs (§4.1), else send the batch down the eager path |
-| `…runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.capture` | record graph-resident sites' static-buffer kernels into every decode graph |
+| `…runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.can_run_graph` | a decode step with work: a graph that holds it (§4.1), else the eager path |
+| `…runner.decode_cuda_graph_runner.DecodeCudaGraphRunner._resolve_lora_variant` | name that graph, so that SGLang replays it |
 | `…runner.prefill_cuda_graph_runner.PrefillCudaGraphRunner.can_run_graph` | send instrumented prefill down the eager path (piecewise prefill graphs are on by default in 0.5.22) |
 | `…output_streamer.SchedulerOutputStreamer.build_additional_customized_info` | return captures in `meta_info["witt"]` |
 | `…output_streamer.SchedulerOutputStreamer.is_request_level_customized_info_key` | emit them once, when the request finishes |
@@ -39,8 +39,9 @@ registered once, when a model is first instrumented. Which modules is decided by
 the architecture table `witt/core/arch.py` (§2). Each hook's fast path for an
 uninstrumented forward is a single global read.
 
-The SGLang adapter is one file, `sglang/plugin.py`: the hooks above, how
-stage boundaries are found, SGLang's batch layout and output path. What does
+The SGLang adapter is `sglang/plugin.py` (the hooks above, how stage boundaries
+are found, SGLang's batch layout and output path) and `sglang/graphs.py`
+(recording and replaying witt's graphs in SGLang's decode runner). What does
 not depend on the engine is shared with the vLLM backend
 (`vllm-integration.md`), in `witt/backends/serving/`:
 
@@ -49,7 +50,7 @@ not depend on the engine is shared with the vLLM backend
 | `runtime.py` | the scheduler-side state: model attachment, loading programs, capture transfer and results |
 | `forward.py` | one forward's work: rows per request (plain integers), groups across requests, and the in-place kernels |
 | `hooks.py` | PyTorch hooks on anchored module instances, and the residual join |
-| `graph.py` | CUDA-graph-resident sites (§4.1): static buffers, capture, replay |
+| `graph.py` | decode graphs with edits and reads in them (§4.1): their arithmetic, and when one is recorded |
 | `store.py`, `client.py` | the data plane, and the client's bundling and result decoding |
 
 ## 2. Where each site lives in SGLang's forward
@@ -145,8 +146,9 @@ Order at each point where a component joins the stream:
 Step 4 reads exactly the value the next layer consumes.
 
 **Exact `set`.** A stream `set` writes the target into the contribution and
-zeros the residual, so the kernel's FP32 add produces exactly the target. Every
-other edit but `scale` touches only the contribution, so the fused path is
+zeros the residual, so the kernel's FP32 add produces exactly the target; a
+`put` does so at the features it names. `scale` and `mul` scale both parts.
+Every other edit touches only the contribution, so the fused path is
 preserved. The tests check bit-exact read-back of `set` at every site, on every
 family.
 
@@ -164,32 +166,59 @@ engine.generate(rid = <bundle>.<i>,        load the bundle once; every op value,
                                            plan rows (CPU, integers) → edits/reads at
                                            hooks → one async D2H of the forward's
                                            captures + event
+put the rows in their places ◀──────────   a file for each 16 MB of them, written by a
+                                           thread while the engine goes on
                                          every step's finished requests:
-                                           assemble in position order; ≤ 64 KiB inline,
-meta_info["witt"] ◀─────────────────────   the rest of the step in ONE safetensors file
+                                           ONE file: the tensors as they left the GPU,
+meta_info["witt"] ◀─────────────────────   and whose rows are where: what is left
+cut out each read, in position order
 ```
 
 * Control goes through SGLang's ordinary request path, while tensors go through
   shared memory. That keeps the plugin independent of SGLang's msgspec request
   schema, which changes between versions.
-* A call costs a constant number of files, not one per request: one bundle in,
-  one result file per scheduler step out. The client reads each file once.
+* A call costs a file for each 16 MB of results, not one per request: one bundle
+  in, one result file per scheduler step in which requests finish, and before that
+  one each time there is so much. The client reads each file once.
+* Nothing goes layer by layer or request by request: a read of several layers
+  is one read, and a file of results holds the few tensors of the forwards as
+  they left the GPU, and an index in plain integers (`Rows` in
+  `serving/store.py`). The last token at all 28 layers of 256 prompts was 7,168
+  tensors before, and cost more than the forward.
 * Only rids that start with `witt-` are looked up, so ordinary traffic never
   touches the store.
 * Captures move to pinned host memory at the end of each forward, mirroring
   SGLang's own routed-expert capturer. GPU memory never accumulates them.
-* **Live reads** (a monitor's, `witt.monitor`) also leave while the request
-  runs. At `begin_forward` the runtime takes the input ids of their requests'
-  rows (`forward_batch.input_ids`, on the forward's stream); at the end of the
-  forward their rows and those tokens join its one copy to pinned memory, and
-  a thread in the scheduler process (`LiveStream`) waits on that copy's event
-  and writes them to `events/`, the forwards done by then in one file. The
-  tokens come over in one asynchronous copy of the forward's input ids, taken
-  at `begin_forward`: no index goes to the device, which would synchronize the
-  stream. The client's reader thread takes
-  each file as it appears (polling every millisecond) and hands the rows to
-  the monitor. The scheduler never waits for this; a finishing request waits
-  until its last rows are written, so they reach the client before its result.
+* **A decode step like the last one is not planned again** (`Steady` in
+  `serving/forward.py`): the same requests, one token each, none of them at a
+  position where an edit or a read of its begins or ends. What such steps read
+  stays one tensor per step (`Tape`) and is written as that; the client takes
+  each read's rows out of every step.
+  So a step costs the same in Python however much is edited and read: about
+  20 µs for 32 requests, where planning an edit at each of 28 layers takes
+  1.3 ms, and as much again for reads.
+* **Much that is read leaves while the engine runs** (`AHEAD`, 16 MB at a time):
+  a thread in the scheduler process (`Sender`) waits for the copies' events and
+  writes the rows to `events/`, and a thread of the client (`Arrivals`) takes each
+  file as it appears and puts every row in its place. So little is left to do when
+  the last token is there, and neither the host's pinned memory nor `/dev/shm`
+  holds more than a few such files. (Every layer of every new token of 32 prompts
+  is 230 MB on Qwen3-0.6B.)
+* **The files are used again.** The client gives a file back once it has copied
+  the rows out, and the scheduler process writes into it (`Store._to_write`). With
+  a new file each time the hand-over takes three times as long: its memory has to
+  be found, mapped, and given up again. Up to 256 MB stay in `/dev/shm` for this
+  while the engine is open. The folder goes when your process ends; if it was
+  killed, when the next one opens an engine.
+* **Live reads** (a monitor's, `witt.monitor`) leave the same way, after every
+  forward. At `begin_forward` the runtime takes the input ids of their requests'
+  rows (`forward_batch.input_ids`, on the forward's stream) in one asynchronous
+  copy: no index goes to the device, which would synchronize the stream. At the end
+  of the forward their rows join its one copy to pinned memory, and the thread
+  writes the forwards done by then into one file. The client's thread hands the
+  rows to the monitor (it looks every millisecond). The scheduler never waits for
+  this; a finishing request waits until its last rows are written, so they reach
+  the client before its result. Every row leaves once.
 
 ### 3.1 Outputs and on-device reductions
 
@@ -199,7 +228,9 @@ meta_info["witt"] ◀───────────────────�
   the gathered rows before the device-to-host copy, so a projection onto k
   directions moves d/k as many bytes. Requests of one call that share a
   transform argument (the same basis, the same SAE encoder) share one read
-  group: one gather and one transform per site for the whole batch.
+  group: one gather per site for the whole batch. The transform runs once for
+  the rows of many layers (`Runtime._take`: when 256 wait for it, or at the
+  forward's end), since a few rows cost it as much as many.
 * **`lens` reads** take residual-stream rows through the final norm module's
   `forward` (its hooks belong to the real stream), the LM head and the
   soft-capping, in chunks of 1024 rows, then their reduction: a logit lens with
@@ -208,8 +239,7 @@ meta_info["witt"] ◀───────────────────�
   buffer. A read at the source site writes its row into the buffer instead of
   returning it, and a `set` on `embed` reads it in the next forward. Decode
   computes one position per step, so one row is in flight; the plan cache
-  keeps hitting because the buffer is the same object every step. Those steps
-  decode eagerly (a `set` is not graph-resident).
+  keeps hitting because the buffer is the same object every step.
 * **Activation-dependent edits** (`project_out`, `feature_set`,
   `feature_scale`, `lowrank`) compute their change (`witt.edits.delta`) from
   the whole stream (`c + r` on a fused site) and add it into the contribution
@@ -224,7 +254,7 @@ meta_info["witt"] ◀───────────────────�
 
 | feature | handling |
 |---|---|
-| CUDA graphs (decode, piecewise prefill) | Clean batches keep their graphs. A decode batch keeps its graph when every instrumented program is graph-resident (§4.1); otherwise, and for all instrumented prefill, the gates send the batch down the eager path. |
+| CUDA graphs (decode, piecewise prefill) | A step without work replays SGLang's graphs. A decode step with work replays one of witt's (§4.1), after a few eager steps of its kind. A prefill with work runs eagerly. |
 | Overlap scheduling | 0.5.22 overlaps with CUDA streams on one thread. Captures are copied on the forward stream with an event and waited on at finish. The extra decode step overlap may run after finish is excluded by position, so results don't depend on the scheduler mode. |
 | Chunked prefill | Programs use absolute positions, and each chunk gets its own window. |
 | Stopping early | When every request in a batch only reads (no tokens, no log-probabilities from SGLang), the forward ends after the deepest layer they need: later decoder layers return what that one did (`serving/hooks.Passable`), which is what the final norm takes. The depth is a request's whole program's, so each chunk of a prefill has the layers a later chunk attends through. The skipped layers' KV is under the request's own salt and is never read. A batch with an ordinary or a generating request runs whole, and so does tensor parallelism. Qwen3-4B, 64 prompts of 512 tokens: 1,132 → 124 ms at layer 1, 1,135 → 649 ms at layer 18 of 36. |
@@ -232,30 +262,59 @@ meta_info["witt"] ◀───────────────────�
 | Retraction / re-prefill | A recomputed position keeps its latest capture. |
 | Batching | Requests own disjoint rows, so edits never leak. This is checked bitwise. |
 
-### 4.1 CUDA-graph-resident decode edits
+### 4.1 Decode graphs with edits and reads in them
 
-Decode is launch-bound on small models, and an eager decode step costs up to
-1.6× a graph replay. For the common decode-time programs, adds (steering) and
-reads at the residual stream and the components joining it, the edits live
-inside SGLang's decode graphs instead:
+SGLang decodes by replaying a CUDA graph: its forward, recorded once per batch
+size and launched whole, without Python. Nothing of witt is in those graphs. A
+decode step with something to edit or read cannot replay them, and running it
+eagerly costs up to six times as much on a small model. Such steps get graphs
+of their own (`serving/graph.py`; `sglang/graphs.py` is SGLang's part):
 
-* **Configured at engine start**: `witt.load(..., graph_sites={"resid_post": "all"})`
-  (sites: `embed`, `attn_out`, `resid_mid`, `mlp_out`, `resid_post`; every model:
-  stage boundaries record at the boundary, the architecture-table families in
-  their module hooks).
-* **Captured**: while SGLang captures its decode graphs, the hooks run as in
-  any forward, with a capture context (`Runtime.capture_ctx`) in which each
-  configured site's work is two kernels on static buffers sized for the largest
-  graph batch: *add the delta buffer* (on the contribution, so the fused
-  add+norm path is kept) and *copy into the capture buffer*.
-* **Replayed**: when every instrumented request of a decode batch only adds and
-  reads at configured sites, the gate writes the batch's deltas into the buffers
-  (the same row kernels as the eager path) and lets SGLang replay. After the
-  forward, reads are gathered from the capture buffers and the deltas are zeroed,
-  so a later clean batch sees nothing.
-* **Cost**: two tiny kernels per configured site per decode step, for every batch;
-  so configure only the sites an experiment needs. Anything else (other ops,
-  other sites, prefill) still runs eagerly, exactly as before.
+* **Recorded while the engine serves.** When four steps of one kind have run
+  eagerly (the same modules, the same kinds of edit), SGLang's own
+  `capture_one_shape` records one more variant of its graph for that batch
+  size, on its dummy batch, with witt's hooks at work. That takes 50 to 90 ms,
+  once. There is nothing to configure.
+* **Holding arithmetic, not values.** At an edited place the graph runs a few
+  operations on static buffers with one row per request: add a buffer, multiply
+  by one, take a buffer's numbers where a mask says so, or apply an edit that
+  depends on the state (`edits.delta`) with each request's own matrix. A row
+  that a step leaves alone holds the neutral number. A place that is read is
+  copied into a buffer. So a graph belongs to a batch size, to places and to
+  kinds of edits. Another value, another token or another request uses it as it
+  is.
+* **Replayed.** The gate (`can_run_graph`) writes the step's values into the
+  buffers, if they changed since the last step, and names the graph
+  (`_resolve_lora_variant`). After the forward the reads are gathered from the
+  buffers.
+* **Bounded.** At most 16 graphs and 512 MB of buffers are kept; past that the
+  longest unused goes. Steps of the same kind at one layer after another are
+  recorded once more, for every layer, and then no more. A batch that grows is
+  recorded for four times its size.
+* **Every kind of edit, every module, and any read** can be in one. What cannot
+  be recorded (more memory than the bound, a place the forward does not reach
+  exactly once) stays eager, and the reason is logged. A prefill with work is
+  always eager.
+* **A step without work** (an edit of prompt tokens only, an ordinary request)
+  has no part in any of this: it replays SGLang's own graph.
+
+`WITT_GRAPH_AFTER` in the environment sets the number of eager steps before a
+recording, or `never`. All GPUs of a tensor-parallel engine must record and
+replay together, so the decisions follow from the programs and the steps alone,
+and a recording counts only when it succeeded on every GPU.
+
+Some attention backends (FlashInfer) keep a plan per batch size in objects made
+when its graph was recorded. A graph of witt's has its own, put in place for its
+replay (`graphs.Replay`).
+
+A graph is not freed by letting go of PyTorch's object for it. cuBLAS keeps the
+partial sums of a matrix product in a scratch buffer, one per stream, and every
+graph recorded on that stream holds its address, SGLang's own graphs included.
+PyTorch (2.13 and 2.14) frees that buffer when it destroys any one of them. The
+others then go on writing into whatever has the memory next: garbage cache
+slots, wrong tokens, or an illegal memory access. So witt frees the recorded
+commands itself and never lets PyTorch destroy the object (`keeping` and `free`
+in `serving/graph.py`, for both engines).
 
 ## 5. Failure model
 
@@ -307,7 +366,8 @@ would also misalign rows). The check costs a few set operations per forward.
   `mlp_act`) are translated into each rank's columns, reads of them and of
   logits are all-gathered, and rank 0 returns results. Basis and SAE edits on a
   sharded site are refused. Pipeline and data parallelism are refused with a
-  clear error.
+  clear error. SGLang 0.5.22 itself cannot run GPT-2 on several GPUs: its
+  attention code fails, with or without witt.
 * **Attention patterns** (`attn_pattern`) are never formed by the engine's
   fused kernels; the compiler runs states that read them on the torch backend.
 * **Not supported:** speculative decoding, and `resid_post` capture at the last
@@ -320,76 +380,25 @@ would also misalign rows). The check costs a few set operations per forward.
 
 ## 7. Performance
 
-**Research workloads** (`scripts/bench.sbatch`: Qwen3-0.6B, bf16, one 1/7 A100
-MIG slice, 2026-10-26):
+What a run through witt takes next to the engine alone, on both engines and two sizes
+of model, is in [performance.md](performance.md), with the scripts that measure it.
+What keeps it small:
 
-| workload | SGLang engine | torch engine |
-|---|---|---|
-| activation patching, 308 variants | 475–586 variants/s | 589 variants/s |
-| attribution patching (forward + backward) | 0.20 s | 0.14 s |
-| RL step, B = 16, 16 tokens (rollout, replay, backward) | 0.50 s; 0.28 s graph-resident | 0.68 s |
-| collection, full rows | 4,171 tok/s | 3,454 tok/s |
-| collection, 8-direction projection | 7,009 tok/s | 3,786 tok/s |
-| steered generation, B = 32 (clean: 3,443) | 1,665 tok/s eager; 3,454 graph-resident | 891 tok/s |
-| logit-lens top-5 at every layer, every generated token | 326 tok/s | 203 tok/s |
-| replay + backward, B = 16, 128 tokens, layers checkpointed | (engine holds half the slice: out of memory) | 0.74 s, +1.9 GiB (0.96 s, +3.3 GiB without) |
-
-Short prompts favour the torch engine on this slice: SGLang spends 0.64 ms per
-plain request in scheduling and IPC (`scripts/bench_engine.py`), and an
-instrumented request 1.0–1.1 ms. Where the engine wins is decoding and wide
-reads: generation, collection, and anything graph-resident.
-
-**Eager instrumentation overhead** (earlier measurement, `scripts/bench.py`;
-batch 32, fresh random prompts per run): times relative to clean requests on
-the same engine.
-
-| scenario | decode-heavy (128 + 64 tokens) | vs clean **eager** | prefill-only (512 tokens) |
-|---|---|---|---|
-| minimal program (1-row read) | 1.63× | 1.03× | 1.02× |
-| steer 1 layer, all positions | 1.62× | 1.02× | 1.01× |
-| steer all 28 layers | 1.99× | 1.26× | 1.27× |
-| read 4 layers, generated positions | 1.86× | 1.16× | 1.03× |
-| read every layer at every position | 3.60× (334 MB) | 2.24× | 1.86× (896 MB) |
-
-* For light programs, nearly all the decode cost is **eager mode**. Instrumented
-  batches don't replay CUDA graphs, and on this small, launch-bound model graphs
-  are worth 1.6× by themselves. Against an eager baseline the framework adds
-  2–3%. Larger models are less launch-bound, so the gap shrinks.
-* The hot path is optimized as follows:
-  * planning runs in plain integers, and the device plan is **cached across
-    steady-state decode steps** (80 builds against 1,240 hits in the
-    benchmark);
-  * contiguous rows are edited as slices;
-  * a batch-wide decode edit is one `index_add_` / `index_copy_`;
-  * all reads at a site are one `index_select`;
-  * one device-to-host copy per forward;
-  * large results are raw safetensors in `/dev/shm`.
-* **CUDA-graph-resident decode edits (§4.1) remove the eager penalty** for
-  adds and reads at configured sites (`graph_sites={"resid_post": "all"}`;
-  `scripts/bench_workloads.py`, B = 32, 64 new tokens, same slice):
-
-  | generation | tokens/s |
-  |---|---|
-  | clean | 3,388 |
-  | steered at one layer, every generated position | 3,410 |
-  | steered, and reading a layer at every generated position | 3,287 |
-
-  A latent-RL rollout (B = 16, 16 tokens, steered) takes 0.17 s graph-resident
-  against 0.35 s eager.
-
-**Monitoring** (`witt.monitor`, `scripts/bench_monitor.py`: Qwen3-0.6B, one
-A100-80GB, batch 32, 128-token prompts, 64 new tokens, a projection at layer 14
-on every generated position, reported live against read at the end):
-
-| SGLang | read at the end | monitored | events |
-|---|---|---|---|
-| eager | 1,555 tok/s | 1,501 (1.036×) | from 64 ms to 1,318 ms, run 1,340 ms |
-| graph-resident read | 8,599 tok/s | 8,347 (1.030×) | from 43 ms to 220 ms, run 240 ms |
-
-The engine's share is one asynchronous token copy per forward and a queue
-put; files are written by a thread that merges the forwards queued by then
-into one raw file (two tensors), so it takes little of the scheduler's GIL.
-Writing one safetensors entry per request instead cost 1.6× graph-resident.
+* **A step without work is SGLang's**, graph and all. A decode step with work replays a
+  graph that holds the work (§4.1).
+* **A decode step like the one before it is planned once** (`Steady`). What the steps
+  read is written out as it left the GPU, a tensor for each step, and cut into the
+  requests' rows by the client.
+* **Planning is in plain integers.** Consecutive rows are edited as a slice, many short
+  runs as one `index_add_` or `index_copy_`. All reads at a site are one `index_select`.
+* **A read of several layers is one read**: planned once, returned as one tensor, and
+  kept as one. Its transform runs once for the rows of many layers, so a lens at every
+  layer is one pass through the LM head.
+* **One copy to the host for each forward**, asynchronous. One file for all requests that
+  finish in a step, its tensors as they are, in `/dev/shm`. Of large reads most has gone
+  to the client by then, while the engine was computing.
+* **A monitored read** adds a copy of the token ids and an entry in a queue. A thread
+  writes the files, and puts the forwards queued by then into one.
 
 ## 8. Verification
 
@@ -402,15 +411,17 @@ spec, so one suite runs on every architecture.
   through the same architecture table. It is itself checked against
   transformers' `hidden_states`, logits, `model.generate`, the identities
   between sites, and router edits acting before expert selection.
-* **SGLang tests** (`tests/test_sglang.py`, plus `test_graph_resident.py`,
+* **Engine tests** (`tests/test_serving.py`, plus `test_engine_graphs.py`,
   `test_memory_release.py`, `test_tp.py`):
   * parity with the oracle at every site the model has, clean and under every
     op kind (SAE and low-rank edits included);
   * natural router logits at the first MoE layer;
   * bit-exact `set` at every site, `router_logits` included;
   * residual-stream identities inside SGLang at every layer;
-  * decode-time steering, eager and CUDA-graph-resident, and bitwise
-    non-interference with clean neighbours in the same graph;
+  * decode graphs with edits and reads in them (§4.1): every kind of edit gives
+    in a graph what it gives in eager steps, at every layer and for a batch
+    that grows, and the requests beside an edited one, or after it, get what
+    they would without it;
   * logits and every on-device transform (logprob, gather, project, top-k,
     SAE features, lens) against the fp32 torch backend;
   * latent feedback against the oracle;
@@ -418,6 +429,11 @@ spec, so one suite runs on every architecture.
     store path; error reporting with engine survival; 16 concurrent edited
     requests; the full compile + session pipeline;
   * tensor parallelism across two GPUs (sharded sites, logits, lens, steering).
+* **What a line means** (`tests/test_meaning.py`): in-place lines, written at
+  random and one by one, against the checkpoint as transformers runs it with
+  plain hooks. The oracle above is given the edits witt recorded; this judge is
+  given the lines, so it sees when one was recorded as something else. On the
+  torch backend in fp32, and on the serving engine (`WITT_ENGINE`).
 * **CPU-runnable tests** (compiler, frontend, torch backend against the oracle,
   methods, runtime kernels against naive references, the no-silent-skip guard):
   `scripts/cpu_families.sh` runs them on every family, a CPU job each.

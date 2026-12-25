@@ -41,8 +41,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import (Callable, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence, Set,
-                    Tuple, Union)
+from typing import (Callable, Dict, FrozenSet, Iterable, List, Mapping, NamedTuple, Optional, Sequence,
+                    Set, Tuple, Union)
 
 import torch
 
@@ -51,6 +51,7 @@ from .errors import CompileError
 from .core.sites import (TORCH_ONLY_MODULES, ModelSpec, canonical, check_site, cols_problem)
 from .ir import (GREEDY, Const, Index, Patch, Prompt, Read, Run, Sampling, Sel, Slice, Value, reads_in,
                  requires_grad, resolve_layers)
+from .packing import raw
 from .resolve import resolve
 from .transforms import Transform
 from .wire import Positions, WireOp, WireProgram, WireRead, computed_limit
@@ -122,6 +123,30 @@ class _Coverage:
         return Positions.list(items)
 
 
+#: What a capture is read at: the one selection, as it is (the same object at
+#: every layer it names), or the union of several.
+Cover = Union[Positions, _Coverage]
+
+
+def _cover(table: Dict[CaptureKey, Cover], keys: Iterable[CaptureKey], pos: Cover) -> None:
+    """``keys`` are read at ``pos`` too."""
+    for ck in keys:
+        have = table.get(ck)
+        if have is None:
+            table[ck] = pos
+        elif have is not pos:
+            if isinstance(have, Positions):
+                one, have = have, _Coverage()
+                have.add(one)
+                table[ck] = have
+            have.add(pos) if isinstance(pos, Positions) else have.merge(pos)
+
+
+def covered(cover: Cover) -> Positions:
+    """The positions of a cover, ascending; of one selection always the same object."""
+    return cover.ascending if isinstance(cover, Positions) else cover.positions()
+
+
 @dataclass
 class State:
     """One backend request: a prompt version, run as one generation (or prefill)."""
@@ -135,12 +160,12 @@ class State:
     latent: int = 0
     latent_from: Optional[Tuple[int, str]] = None
     #: everything the plan may read of it
-    coverage: Dict[CaptureKey, _Coverage] = field(default_factory=dict)
+    coverage: Dict[CaptureKey, Cover] = field(default_factory=dict)
     #: of that, what is needed in this call: what the wants read, and (the
     #: executor adds it) what the edits' values of the states that run read
-    asked: Dict[CaptureKey, _Coverage] = field(default_factory=dict)
-    #: what its own edits' values read: needed only when it runs
-    sources: List[Tuple[StateKey, CaptureKey, Positions]] = field(default_factory=list)
+    asked: Dict[CaptureKey, Cover] = field(default_factory=dict)
+    #: what its own edits' values read, each at all its layers: needed only when it runs
+    sources: List[Tuple[StateKey, Tuple[CaptureKey, ...], Positions]] = field(default_factory=list)
     deps: Set[StateKey] = field(default_factory=set)
     differentiable: bool = False
     parametric: bool = False
@@ -148,15 +173,15 @@ class State:
     #: None: everything it is read at)
     fetch: Optional[Dict[CaptureKey, Positions]] = None
 
-    def ask(self, ck: CaptureKey, pos: Positions) -> None:
+    def ask(self, keys: Iterable[CaptureKey], pos: Positions) -> None:
         """These entries are needed in this call."""
-        self.asked.setdefault(ck, _Coverage()).add(pos)
+        _cover(self.asked, keys, pos)
 
     def absorb(self, other: "State") -> None:
         """Serve what is read of ``other`` too: a state of the same tokens and edits."""
         for mine, theirs in ((self.coverage, other.coverage), (self.asked, other.asked)):
-            for ck, cov in theirs.items():
-                mine.setdefault(ck, _Coverage()).merge(cov)
+            for ck, cover in theirs.items():
+                _cover(mine, (ck,), cover)
         self.sources += other.sources
         self.deps |= other.deps
 
@@ -192,7 +217,7 @@ class State:
     @property
     def captures(self) -> Dict[CaptureKey, Positions]:
         """Every entry the plan reads of this state."""
-        return {k: c.positions() for k, c in self.coverage.items()}
+        return {k: covered(c) for k, c in self.coverage.items()}
 
     @property
     def returns(self) -> Dict[CaptureKey, Positions]:
@@ -210,12 +235,14 @@ class State:
         the tokens <= T alone, so the tokens after the last one asked for change
         nothing that is returned. All n when they do: an attention pattern is
         as wide as the run, and see ``ModelSpec.rope_by_length``."""
-        need = 1
+        need, last = 1, None
         for ck, pos in self.fetch.items():
+            if pos is last and ck.transform is None:         # as at the layer before
+                continue
             if pos.last is None or ck.module == "attn_pattern" or spec.rope_by_length:
                 return n
             scored = ck.transform is not None and ck.transform.needs_next_token
-            need = max(need, pos.last + 1 + scored)          # ... and the token a score is of
+            need, last = max(need, pos.last + 1 + scored), pos       # ... and the token a score is of
         return min(need, n)
 
     def deepest_layer(self, ops: Sequence[WireOp]) -> int:
@@ -427,9 +454,11 @@ def _ride_along(states: Dict[StateKey, State]) -> Dict[StateKey, StateKey]:
 
 def _check_computed(states: Dict[StateKey, State]) -> None:
     for st in states.values():
-        limit = st.computed_limit()
-        for (layer, module, *_), cov in st.coverage.items():
-            p = cov.positions()
+        limit, checked = st.computed_limit(), None
+        for (layer, module, *_), cover in st.coverage.items():
+            if cover is checked:                     # the same tokens as at the layer before
+                continue
+            checked, p = cover, covered(cover)
             if p.first >= limit or (p.last is not None and p.last >= limit):
                 want = (f"token {p.first}" if p.count == 1 else f"tokens {p.first} to "
                         f"{'the end' if p.last is None else p.last}")
@@ -446,9 +475,21 @@ def fmt_state(key: StateKey) -> str:
     return f"{key[0]}@v{key[1]}" + ("" if key[2] is None else f"#{key[2]}")   # any 3-tuple
 
 
-def capture_key(rd: Read, layer: int) -> CaptureKey:
-    cl, cm = canonical(layer, rd.region.module)
-    return CaptureKey(cl, cm, rd.region.cols, rd.transform, rd.grad)
+def capture_keys(rd: Read, spec: ModelSpec) -> Tuple[CaptureKey, ...]:
+    """What a read captures, at each of its layers."""
+    keys = _capture_keys(spec, rd.region.module, rd.region.layers, rd.region.cols, rd.grad)
+    return keys if rd.transform is None else tuple([k._replace(transform=rd.transform) for k in keys])
+
+
+@lru_cache(maxsize=1 << 12)
+def _capture_keys(spec: ModelSpec, module: str, layers: Sel, cols: Optional[Tuple[int, int]],
+                  grad: bool) -> Tuple[CaptureKey, ...]:
+    """Of a read without a transform (one holds tensors, which a cache would keep)."""
+    out = []
+    for layer in resolve_layers(layers, spec.n_layers):
+        check_site(spec, layer, module)
+        out.append(CaptureKey(*canonical(layer, module), cols, None, grad))
+    return tuple(out)
 
 
 def capture_name(key: CaptureKey) -> str:
@@ -464,23 +505,21 @@ def capture_name(key: CaptureKey) -> str:
 def _add_capture(st: State, rd: Read, spec: ModelSpec, by: Optional[State] = None) -> None:
     """``rd`` may be read of ``st``: asked for by a want, or (``by``) by an edit's
     value of a state, which needs it only when that state runs."""
-    region, keys = rd.region, st.computed_limit()
+    region, limit = rd.region, st.computed_limit()
     pos = token_positions(region.tokens, len(st.prompt))
-    problem = cols_problem(spec, region.module, region.cols, keys)
+    problem = cols_problem(spec, region.module, region.cols, limit)
     if problem is None and rd.transform is not None:
         problem = rd.transform.stale() or rd.transform.site_problem(
             region.module, region.cols) or rd.transform.check(
-            spec.width(region.module, region.cols, keys), spec.vocab_size)
+            spec.width(region.module, region.cols, limit), spec.vocab_size)
     if problem:
         raise CompileError(f"{region.module}: {problem}")
-    for layer in resolve_layers(region.layers, spec.n_layers):
-        check_site(spec, layer, region.module)
-        ck = capture_key(rd, layer)
-        st.coverage.setdefault(ck, _Coverage()).add(pos)
-        if by is None:
-            st.ask(ck, pos)
-        else:
-            by.sources.append((st.key, ck, pos))
+    keys = capture_keys(rd, spec)
+    _cover(st.coverage, keys, pos)
+    if by is None:
+        st.ask(keys, pos)
+    else:
+        by.sources.append((st.key, keys, pos))
 
 
 def _check_patch(patch: Patch, prompts: Dict[str, Prompt], spec: ModelSpec) -> None:
@@ -534,12 +573,12 @@ LATENT_READ = "__latent__"
 
 def lower(st: State, prompts: Dict[str, Prompt], spec: ModelSpec, evaluate: Evaluate, *,
           feedback: bool = False, fed: Optional[Tuple[int, torch.Tensor]] = None,
-          live: FrozenSet[str] = frozenset()) -> WireProgram:
+          live: FrozenSet[CaptureKey] = frozenset()) -> WireProgram:
     """One state's patches as canonical, absolute, concrete wire ops, and its
     captures as reads. ``feedback``: the state generates with latent steps (the
     engine feeds its own states back, and records them under LATENT_READ).
     ``fed``: (first position, inputs) recorded from an earlier latent run, set
-    as constants when that run is replayed as a prefill. ``live``: capture names
+    as constants when that run is replayed as a prefill. ``live``: captures
     delivered as they are computed (a monitor's)."""
     ops, latent = lower_ops(st, prompts, spec, evaluate, feedback=feedback, fed=fed)
     return WireProgram(ops=ops, reads=lower_reads(st, live) + latent, spec=spec.to_dict())
@@ -580,11 +619,26 @@ def lower_ops(st: State, prompts: Dict[str, Prompt], spec: ModelSpec, evaluate: 
     return ops, reads
 
 
-def lower_reads(st: State, live: FrozenSet[str] = frozenset()) -> List[WireRead]:
-    """What a run of a state returns (``State.returns``), as wire reads."""
-    return [WireRead(capture_name(k), k.layer, k.module, p, k.cols, transform=k.transform, grad=k.grad,
-                     live=capture_name(k) in live)
-            for k, p in st.returns.items()]
+def lower_reads(st: State, live: FrozenSet[CaptureKey] = frozenset()) -> List[WireRead]:
+    """What a run of a state returns (``State.returns``), as wire reads: the same
+    tokens, columns and transform at several layers are one."""
+    alike: Dict[Tuple, Tuple[Positions, List[CaptureKey]]] = {}
+    for k, pos in st.returns.items():
+        # Layers of one read share its selection and its transform; a gradient read has one layer.
+        how = (k.module, id(pos), k.cols, id(k.transform), k.layer if k.grad else None, k in live)
+        alike.setdefault(how, (pos, []))[1].append(k)
+    reads = []
+    for (*_, watched), (pos, keys) in alike.items():
+        k, more = keys[0], len(keys) - 1
+        reads.append(WireRead(capture_name(k) + (f"+{more}" if more else ""),
+                              tuple([k.layer for k in keys]) if more else k.layer,
+                              k.module, pos, k.cols, k.transform, k.grad, watched))
+    return reads
+
+
+def read_keys(rd: WireRead) -> Tuple[CaptureKey, ...]:
+    """The captures a wire read (``lower_reads``) returns, in the order of its layers."""
+    return tuple([CaptureKey(layer, rd.module, rd.cols, rd.transform, rd.grad) for layer in rd.layers])
 
 
 def _latent(st: State, feedback: bool, fed) -> Tuple[List[WireOp], List[WireRead]]:
@@ -687,8 +741,18 @@ def _orthonormal(v: torch.Tensor, d: int, kind: str = "project_out") -> torch.Te
     b = b[None] if b.dim() == 1 else b.reshape(-1, b.shape[-1])
     if b.shape[-1] != d:
         raise CompileError(f"{kind} direction width {b.shape[-1]} != site width {d}")
-    _, s, vh = torch.linalg.svd(b, full_matrices=False)
-    keep = s > s[0] * 1e-5 if s.numel() and s[0] > 0 else s > 0
-    if not bool(keep.any()):
+    basis = _basis(bytes(raw(b.cpu())), d)
+    if not len(basis):
         raise CompileError(f"{kind}: the directions are all zero")
-    return vh[keep].contiguous()
+    return basis.to(b.device)
+
+
+@lru_cache(maxsize=32)
+def _basis(directions: bytes, d: int) -> torch.Tensor:
+    """Kept by the directions' numbers: a direction removed from every prompt of
+    a batch is computed once, and is one tensor in all of their programs."""
+    if not directions:
+        return torch.empty(0, d)
+    b = torch.frombuffer(bytearray(directions), dtype=torch.float32).view(-1, d)
+    _, s, vh = torch.linalg.svd(b, full_matrices=False)
+    return vh[s > s[0] * 1e-5].contiguous()

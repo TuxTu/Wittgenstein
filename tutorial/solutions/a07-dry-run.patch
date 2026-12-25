@@ -1,8 +1,8 @@
 diff --git a/docs/guide.md b/docs/guide.md
-index 3464f79..c168de1 100644
+index 0a7d000..970767a 100644
 --- a/docs/guide.md
 +++ b/docs/guide.md
-@@ -229,6 +229,10 @@ several values need are captured once. One value gives one tensor and several a
+@@ -233,6 +233,10 @@ several values need are captured once. One value gives one tensor and several a
  list; a tuple, list or dict of values comes back as the same structure, a
  generation as its token ids, and anything that is not lazy as it is.
  
@@ -13,10 +13,10 @@ index 3464f79..c168de1 100644
  ## 3. Edits
  
  An in-place operation on an activation records an edit of its prompt. It
-@@ -682,6 +686,6 @@ and `p[tokens][layers].module.edits` those that wrote that activation.)
+@@ -775,6 +779,6 @@ and `p[tokens][layers].module.edits` those that wrote that activation.)
  | generations | `g.text`, `g.tokens`, `g.token_ids`, `g[tokens][layers].module`, `g.logprob()` |
  | edits | PyTorch's in-place operations, and `project_out_`, `clamp_along_`, `add_normed_`, `add_lowrank_`, `set_features_`, `scale_features_`, `route_`, `block_` |
- | reductions | PyTorch's (§7), and `x.lens()`, `logits.next_logprob()`, `witt.SAE` |
+ | reductions | PyTorch's (§7), and `x.lens()`, `x.words(k)`, `logits.next_logprob()`, `witt.SAE` |
 -| computing | looking at a value; `witt.compute(*values)` for one plan; `witt.monitor(g, when=..., **values)` |
 +| computing | looking at a value; `witt.compute(*values)` for one plan (`witt.plan`: a dry run); `witt.monitor(g, when=..., **values)` |
  | gradients | `torch.autograd.grad`, `.backward()`, `.retain_grad()` / `.grad`, `torch.no_grad()` |
@@ -44,10 +44,10 @@ index 5aa873e..3a47ab5 100644
      "WittError", "SiteError", "EditError", "CompileError", "WireError", "BackendError",
  ]
 diff --git a/witt/execute.py b/witt/execute.py
-index bc50c5e..1ddc5ec 100644
+index 1eba887..f9bb28c 100644
 --- a/witt/execute.py
 +++ b/witt/execute.py
-@@ -164,6 +164,13 @@ class Executor:
+@@ -174,6 +174,13 @@ class Executor:
              if paused:
                  gc.enable()
  
@@ -61,7 +61,7 @@ index bc50c5e..1ddc5ec 100644
      def adopt(self, pid: str, p: Prompt) -> None:
          """Track a prompt from its making (``Filing.adopt``)."""
          self.filing.adopt(pid, p)
-@@ -180,7 +187,7 @@ class Executor:
+@@ -215,7 +222,7 @@ class Executor:
      def _evaluate(self, prompts, wants, runs, known_runs, live, differentiable=True) -> Outcome:
          store = self.filing
          t0 = time.perf_counter()
@@ -71,10 +71,10 @@ index bc50c5e..1ddc5ec 100644
          for pid, prompt in prompts.items():
              store.adopt(pid, prompt)
 diff --git a/witt/frontend/model.py b/witt/frontend/model.py
-index 46f9578..7515cab 100644
+index 13902a9..c867287 100644
 --- a/witt/frontend/model.py
 +++ b/witt/frontend/model.py
-@@ -30,6 +30,7 @@ from .ref import ActivationRef
+@@ -34,6 +34,7 @@ from .ref import ActivationRef
  
  if TYPE_CHECKING:
      from ..backends.base import Backend
@@ -82,9 +82,9 @@ index 46f9578..7515cab 100644
      from .chat import Chat
      from .group import PromptGroup
      from .roots import Prompt
-@@ -206,9 +207,7 @@ class Model:
-         again reads them there."""
-         tree = values[0] if len(values) == 1 else list(values)
+@@ -244,9 +245,7 @@ class Model:
+         """``compute``. ``own`` False, for who only looks at the values: they are
+         what the store keeps, without a copy."""
          leaves = _leaves(tree)
 -        _refuse_unreadable(leaves)
 -        lazies = list({id(v): v for v in leaves if type(v) is ActivationRef and v._value is None}.values())
@@ -93,9 +93,9 @@ index 46f9578..7515cab 100644
          got, sampled = {}, {}
          if lazies or gens:
              out = self._evaluate([t._node for t in lazies], [g.run for g in gens])
-@@ -220,13 +219,27 @@ class Model:
-                   else sampled[id(v)] if _is_generation(v) else v for v in leaves]
-         return _rebuild(tree, iter(result))
+@@ -265,13 +264,27 @@ class Model:
+         """Whether this is a monitor's callback: the model is running its generation."""
+         return getattr(DELIVERING, "active", False)
  
 +    def plan(self, *values) -> "Plan":
 +        """What ``compute(*values)`` would run, without running it: the same values
@@ -113,16 +113,16 @@ index 46f9578..7515cab 100644
 +
      def _evaluate(self, wants=(), runs=(), live=None):
          """One plan on the executor, one at a time."""
-         if getattr(DELIVERING, "active", False):
+         if self._busy:
              raise RuntimeError("a monitor callback cannot compute: the model is running its "
                                 "generation (iterate the monitor, or compute after run())")
          with self._lock:
 -            out = self.executor.evaluate(self._prompts, wants, runs, self._runs, live=live,
 +            out = self.executor.evaluate(*self._inputs(wants, runs), live=live,
                                           differentiable=torch.is_grad_enabled())
-         self.last = out                  # the plan and timings of the most recent compute
+         self.last = replace(out, values=[], _probes={})     # the plan and timings, and none of the numbers
          return out
-@@ -397,6 +410,15 @@ def _refuse_unreadable(leaves) -> None:
+@@ -466,6 +479,15 @@ def _refuse_unreadable(leaves) -> None:
              raise v._no_value()
  
  
@@ -138,7 +138,7 @@ index 46f9578..7515cab 100644
  def _rebuild(x, results):
      """``x``'s structure with its leaves replaced, in order, from ``results``."""
      if isinstance(x, dict):
-@@ -468,11 +490,27 @@ def compute(*values):
+@@ -539,11 +561,27 @@ def compute(*values):
      """Compute lazy values, all in one plan, as plain tensors. One value gives
      one tensor, several a list; a tuple, list or dict comes back as the same
      structure. A generation is sampled in the same plan and gives its token ids."""

@@ -20,8 +20,8 @@ memory-bounded captures, every architecture family the serving engines run,
 and no lock-in to one serving engine.
 
 Non-goals (settled): KV-cache or prefix-cache reuse across runs; computed
-values as tensor subclasses (they are plain tensors; only the lazy handle is a
-subclass); a separate activation-space object.
+values as tensor subclasses (they are plain tensors, and the lazy handle is a
+type of its own); a separate activation-space object.
 
 ## 2. Layers
 
@@ -84,11 +84,15 @@ Decided here (the record's open items; `witt/frontend/`):
   `numpy`, `cpu`, `to(device)` compute the value, once; the handle keeps it. A
   computed value is a plain tensor on the CPU, never a subclass.
 * **In-place is an edit; nothing else is.** On an activation, PyTorch's
-  in-place operations record patches: `+=`/`add_` an `add`, `*=` by a number a
-  `scale`, `zero_` a `scale` by 0, assignment / `copy_` / `fill_` a `set`; any
-  other in-place method `f_` is a `set` of `f(x)`, reading the place as it is
-  (two stages; not at positions a generation has yet to produce). Pure methods
-  never edit. witt's own edits follow PyTorch's naming: a trailing underscore.
+  in-place operations record patches: `+=`/`add_` an `add`, `*=` a `scale` (by a
+  number) or a `mul` (by a tensor), `zero_` a `scale` by 0, assignment /
+  `copy_` / `fill_` a `set`; any other in-place method `f_` is a `set` of
+  `f(x)`, reading the place as it is (two stages; not at positions a generation
+  has yet to produce). On a part of an activation that no address names (one
+  feature, a list, a mask, `x.T[0]`), one patch on the tokens and layers named,
+  whose value leaves the other features alone: 0 in an `add`, 1 in a `mul`,
+  `NaN` in a `put` (`frontend/inplace.py`). Pure methods never edit. witt's own
+  edits follow PyTorch's naming: a trailing underscore.
 * **Views.** Indexing an activation by tokens, layers, heads or a run of
   features gives a narrower place: a `Location` of the same root (flat, never
   a pointer to the wider one). It shares edits with the handle it was taken
@@ -140,8 +144,8 @@ Decided here (the record's open items; `witt/frontend/`):
 * **What a run returns**: only the entries the plan reads that the store
   lacks (`State.fetch`); a state with nothing blank does not run.
 * **Edits are resolved per state** (`resolve.py`): a record hidden behind a
-  later `set` is dropped, `set` / `add` / `scale` on the same tokens compose
-  into one step, single-token records are stacked. Each state from its own
+  later `set` is dropped, `set` / `put` / `add` / `scale` / `mul` on the same
+  tokens compose into one step, single-token records are stacked. Each state from its own
   records, which are never rewritten.
 * **Read transforms** lower onto the wire, so they run where the activation
   is: `project(basis)`, `gather(cols)`, `logprob(token_ids)`, `next_logprob`,
@@ -175,6 +179,9 @@ Where hidden states are kept, and how an edit affects what is kept
   index, the versions its state can read, pointing at the same vectors
   (`Filing.copy`). So does a prompt that only begins as its parent does (a
   step, a longer chat: `frontend/carry.py`), as far as their tokens agree.
+  The numbers stay in the tensors they came in, the layers of one read in one
+  (`Capture`): the tables point into them, and a tensor is used, dropped and
+  counted at once.
 * **A read fills only what it refers to**, and of that only what is blank
   (`Filing.blank` → `State.fetch` → the wire reads). There is no read-ahead.
 * **A run for blank entries ends at the last token and the deepest layer they
@@ -212,12 +219,12 @@ written once, in `witt/backends/serving/`:
 
 | file | what | where it runs |
 |---|---|---|
-| `client.py` | validate, bundle, split off next-token logprobs, decode results | client |
-| `store.py` | the `/dev/shm` data plane: one bundle per call, one result file per step | both |
-| `runtime.py` | load programs, plan each forward, run site work, move captures to host, assemble | engine workers |
+| `client.py` | validate, bundle, split off next-token logprobs, take results | client |
+| `store.py` | the `/dev/shm` data plane: one bundle per call, files of rows that are used again | both |
+| `runtime.py` | load programs, plan each forward, run site work, move captures to the host and the store | engine workers |
 | `forward.py` | one forward's plan (plain integers) and the in-place kernels | engine workers |
 | `hooks.py` | PyTorch hooks on the modules `core/arch.py` anchors; the residual join | engine workers |
-| `graph.py` | CUDA-graph-resident decode edits | engine workers |
+| `graph.py` | decode graphs with edits and reads in them, recorded while the engine serves | engine workers |
 
 An engine adapter supplies only what differs by engine:
 
@@ -228,6 +235,7 @@ An engine adapter supplies only what differs by engine:
 | forward layout | `ForwardBatch` (extend/decode lens) | `InputBatch` (`query_start_loc`, `num_computed_tokens`) |
 | residual stream | stage boundaries; else fused add+norm | fused add+norm; else explicit adds |
 | leaving graphs | `can_run_graph` gates | `need_eager`, `skip_compiled` |
+| recording a graph | one more variant (`capture_one_shape`) | one more descriptor (`ModelCudaGraphManager.capture`) |
 | results return | `meta_info["witt"]` at finish | `collective_rpc("witt_take")` after `generate` |
 | memory release | memory saver | sleep mode |
 
@@ -242,8 +250,9 @@ algebra the SGLang runtime uses on `(contribution, residual)`.
 
 * **Compute.** One forward per state; every state of a stage in one batched call.
   Then:
-  * instrumented SGLang decode within 1.05× of clean eager, then CUDA-graph
-    resident edits, to remove the eager penalty for static decode-time programs;
+  * a decode step with nothing to edit or read is the engine's own, compiled
+    and in its CUDA graph; one with work is in a graph of witt's that holds its
+    arithmetic: every kind of edit, reads, any module (`serving/graph.py`);
   * the torch backend batches by length bucket, runs under `inference_mode`
     when no grad is needed, and supports per-layer gradient checkpointing.
 * **Memory.**
@@ -266,8 +275,8 @@ algebra the SGLang runtime uses on `(contribution, residual)`.
    backends; D2H bytes measured.
 5. **Research library**: patching sweeps, attribution, rollout/replay
    training, `collect`. Each comes with an example and a benchmark.
-6. **Performance**: profile and optimize hot paths; CUDA-graph-resident
-   decode edits; memory release/resume for rollout+replay on one GPU.
+6. **Performance**: profile and optimize hot paths; decode graphs with the
+   edits and reads in them; memory release/resume for rollout+replay on one GPU.
 7. **Scale**: tensor parallelism on the SGLang backend.
 
 Status (2026-10-26): phases 1–7 are built; GPU verification of the latest
@@ -282,8 +291,9 @@ optimizing for the research workloads:
   the GPU); engine-side read groups shared across requests;
 * methods: path patching;
 * sampling: top-p / top-k;
-* CUDA-graph-resident decode edits on every family, not only stage-boundary
-  models;
+* decode graphs with edits and reads in them, for every kind of edit and every
+  family, recorded while the engine serves (2026-12-24; before that, adds and
+  reads at sites named at the start);
 * continuous thoughts (`latent=k`): the model's own states fed back as inputs
   in every backend, recorded and replayed as constants;
 * attention knockout (`block`);
@@ -363,9 +373,10 @@ differently, `ModelSpec.from_hf_config`; then a tiny checkpoint in
    writes the bundle to the store, submits each request carrying its witt id
    and a unique prefix-cache salt, with exactly `max_new_tokens` generated
    (up to one of the request's `stop` ids, which is returned too; no other
-   early end), then turns each runtime manifest into a result with
-   `serving.client.result`, and answers next-token logprob reads from the
-   engine's own logprobs (`serving.client.answer_logprobs`);
+   early end), and waits for them inside `serving.client.Arrivals`, which takes
+   the rows that come meanwhile. Its `result` then turns each runtime manifest
+   into a result, and `serving.client.answer_logprobs` answers next-token
+   logprob reads from the engine's own logprobs;
 2. in the engine's worker processes: a `serving.runtime.Runtime` subclass
    (its architecture table, `find_layers` if its layers reach the stream some
    other way, `parallel` and `gather` for tensor parallelism), and hooks that,

@@ -51,14 +51,18 @@ def test_guide_examples_run(fm):
     p[2][l2].attn_out.zero_()
     x[1, :8] = 0.0                                       # an index is a narrower place
     x.clamp_(min=-10, max=10)                            # any in-place method
+    x[..., 5] = 0.0                                      # one feature, a list of them
+    x[..., [5, 9]] *= 2
+    x.T[0] = 0.0                                         # through a view
+    assert float(x[:, [0, 5]].cpu().abs().max()) == 0.0
     p[:, l2].resid_post.project_out_(torch.randn(2, d))
-    p[1][1].mlp_out = p[1][1].mlp_out * 2
-    assert p.version == 8
+    p[1][1].mlp_out = p[1][1].mlp_out + v
+    assert p.version == 11
     assert not torch.allclose(before.cpu(), p[-1][l2].resid_post.cpu())
-    assert (h + v).shape == (d,) and h.add(v).shape == (d,) and p.version == 8    # pure: no edit
+    assert (h + v).shape == (d,) and h.add(v).shape == (d,) and p.version == 11   # pure: no edit
     variant = p.clone()
     variant[-1][l].resid_post.zero_()
-    assert (p.version, variant.version) == (8, 9)
+    assert (p.version, variant.version) == (11, 12)
     p[:, l2].resid_post.clamp_along_(v, min=0.0)
     p[2][1].resid_post.add_normed_(v)
 

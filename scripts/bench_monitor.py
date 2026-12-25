@@ -7,7 +7,10 @@ when the first event arrived, how events were spread over the run, and how
 long after the last event the run returned.
 
     witt_python scripts/bench_monitor.py [--model Qwen/Qwen3-0.6B] [--engine sglang]
-        [--batch 32] [--prompt 128] [--new 64] [--graph]
+        [--batch 32] [--prompt 128] [--new 64]
+
+``WITT_GRAPH_AFTER=never`` keeps the engine from recording a decode graph with
+the read in it, for comparison.
 """
 import argparse
 import statistics
@@ -31,13 +34,11 @@ def main():
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--prompt", type=int, default=128)
     ap.add_argument("--new", type=int, default=64)
-    ap.add_argument("--graph", action="store_true", help="the read's layer is graph-resident")
     ap.add_argument("--repeats", type=int, default=3)
     args = ap.parse_args()
     from transformers import AutoConfig
     L = AutoConfig.from_pretrained(args.model).num_hidden_layers // 2
-    kw = {"graph_sites": {"resid_post": [L]}} if args.graph else {}
-    m = witt.load(args.model, engine=args.engine, **kw)
+    m = witt.load(args.model, engine=args.engine)
     u = torch.randn(1, m.spec.hidden_size)
     tokens = args.batch * (args.new - 1)
 
@@ -63,7 +64,7 @@ def main():
         rows["monitored"].append(dt)
         assert len(times) == tokens, (len(times), tokens)
         spread.append((min(times), statistics.median(times), max(times), elapsed))
-    print(f"{args.model} on {args.engine}{' (graph-resident read)' if args.graph else ''}: "
+    print(f"{args.model} on {args.engine}: "
           f"batch {args.batch}, prompt {args.prompt}, {args.new} new tokens, read at layer {L}")
     for name, ts in rows.items():
         t = statistics.median(ts)

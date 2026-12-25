@@ -31,14 +31,17 @@ def batches(items: Iterable, n: int) -> Iterator[List]:
         yield batch
 
 
-def per_batch(m: Model, items: Iterable, batch: int, read: Callable[[Any], Any]) -> Iterator[List]:
+def per_batch(m: Model, items: Iterable, batch: int, read: Callable[[Any], Any],
+              own: bool = True) -> Iterator[List]:
     """``read(item)`` computed for every item, a list a batch: a lazy value, or
-    a structure of them, which comes back as the same structure (None as None)."""
+    a structure of them, which comes back as the same structure (None as None).
+    ``own`` False: the caller does not change the values, and gets no copy."""
     for chunk in batches(items, batch):
         owned = [m.prompt(x) if isinstance(x, (str, list, tuple)) else x for x in chunk]
-        values = m.compute([read(x) for x in owned])
+        values = m._compute([read(x) for x in owned], own)
         del owned                                # before the next batch is made, and while this one is used
         yield values
+        del values                               # while the next one is computed
 
 
 def at_once(nbytes: int) -> int:

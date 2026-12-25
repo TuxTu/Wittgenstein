@@ -8,10 +8,12 @@ written: a later one wins on the units it covers. ``resolve`` rewrites the ops
 of ONE state into fewer that do the same:
 
 * a record hidden behind a later ``set`` of the same units, whole, is dropped;
-* ``set``, ``add`` and ``scale`` on the same units compose into one step,
-  x' = a·x + b. It is worked out once for each group of tokens that share a
-  trace, never token by token: the tokens of a site are cut where a record's
-  region starts or ends, and inside a cut every token has the same records;
+* ``set``, ``put``, ``add``, ``scale`` and ``mul`` on the same units compose
+  into one step, x' = a·x + b (a: a number, or a factor for every feature), and
+  the numbers a ``put`` left at its features. It is worked out once for each
+  group of tokens that share a trace, never token by token: the tokens of a
+  site are cut where a record's region starts or ends, and inside a cut every
+  token has the same records;
 * what is left for single tokens is stacked into one write with a row a token.
 
 Edits of other kinds (a projection, a clamp, ...) stay as steps, in order, with
@@ -28,11 +30,12 @@ is exact. A run of records is replaced only when that takes fewer steps;
 otherwise it stays as written.
 
 ``decided`` answers a read without the model: where the trace of a unit ends in
-a ``set`` (possibly followed by ``add`` and ``scale``), its value at that site
-is known from the records alone.
+a ``set`` (possibly followed by ``put``, ``add``, ``scale`` and ``mul``), its
+value at that site is known from the records alone.
 """
 from __future__ import annotations
 
+import operator
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -40,8 +43,8 @@ import torch
 from .wire import FAR as _FAR
 from .wire import Positions, WireOp, ranges_index
 
-#: The kinds that compose: x' = a·x + b.
-AFFINE = frozenset({"set", "add", "scale"})
+#: The kinds that compose: x' = a·x + b, feature by feature.
+AFFINE = frozenset({"set", "put", "add", "scale", "mul"})
 Spans = List[Tuple[int, int]]                     # disjoint half-open intervals, ascending
 
 
@@ -161,8 +164,9 @@ def _visible(ops: List[WireOp]) -> List[WireOp]:
 
 
 def _compose(run: List[WireOp]) -> List[WireOp]:
-    """A run of ``set`` / ``add`` / ``scale`` ops of one site and feature
-    slice, as one x' = a·x + b for each group of tokens with the same trace."""
+    """A run of affine ops of one site and feature slice, as one x' = a·x + b
+    for each group of tokens with the same trace, and what the ``put`` ops
+    among them set, as they leave it."""
     if len(run) < 2:
         return run
     spans = [_spans(o.positions) for o in run]
@@ -196,13 +200,11 @@ def _compose(run: List[WireOp]) -> List[WireOp]:
         return WireOp(first.layer, first.module, positions, kind, value=value, scale=scale,
                       cols=first.cols)
 
-    scales: List[WireOp] = []
-    sets: List[WireOp] = []
-    adds: List[WireOp] = []
+    out_of: Dict[str, List[WireOp]] = {"scale": [], "mul": [], "set": [], "add": [], "put": []}
     for cover, where in groups.items():
         if len(cover) == 1 and where == spans[cover[0]] and not _single(where):
             o = run[cover[0]]                        # one op, all of it: as it was written
-            (scales if o.kind == "scale" else sets if o.kind == "set" else adds).append(o)
+            out_of[o.kind].append(o)
             continue
         tail = where[-1][1] == _FAR                  # an open-ended range: one row for all of it
         finite = where[:-1] if tail else where
@@ -214,31 +216,56 @@ def _compose(run: List[WireOp]) -> List[WireOp]:
         last_set = max((j for j, i in enumerate(cover) if run[i].kind == "set"), default=0)
         is_set = run[cover[last_set]].kind == "set"
         for positions, at in pieces:
-            a, b = 1.0, None
+            # x' = a·x + b, and p where p is a number. a: a number, or a tensor of factors.
+            a, b, p = 1.0, None, None
             for i in cover[last_set:]:               # in the order written, from the last set on
                 o = run[i]
-                if o.kind == "scale":
-                    a *= o.scale
-                    b = None if b is None else b * o.scale
-                    continue
-                v = _value_at(o, at).float()
+                v = o.scale if o.kind == "scale" else _value_at(o, at).float()
                 if o.kind == "set":
-                    a, b = 0.0, v
+                    b = v
+                elif o.kind == "put":
+                    if is_set:
+                        b = _put(b, v)
+                    else:
+                        p = v if p is None else _put(p, v)
                 else:
-                    b = v if b is None else b + v.to(b.device)
+                    was = p
+                    if o.kind == "add":
+                        b, p = _on(b, v, operator.add, v), _on(p, v, operator.add)
+                    else:
+                        a, b, p = _on(a, v, operator.mul), _on(b, v, operator.mul), _on(p, v, operator.mul)
+                    if p is not None and bool((p.isnan() & ~was.isnan()).any()):
+                        return run                   # ∞·0: a number that is none, which p cannot say
             if is_set:                               # whatever the model holds there: b
-                sets.append(op("set", positions, b))
+                out_of["set"].append(op("set", positions, b))
                 continue
             # No set among them: a·x + b, also when a is 0 (a scale by zero is
             # not a set: 0·x is not 0 for an x that is not finite).
-            if a != 1.0:
-                scales.append(op("scale", positions, scale=a))
+            if isinstance(a, torch.Tensor):
+                out_of["mul"].append(op("mul", positions, a))
+            elif a != 1.0:
+                out_of["scale"].append(op("scale", positions, scale=a))
             if b is not None:
-                adds.append(op("add", positions, b))
-    out = [*scales, *_stack(sets, op), *_stack(adds, op)]
+                out_of["add"].append(op("add", positions, b))
+            if p is not None:
+                out_of["put"].append(op("put", positions, p))
+    out = [*out_of["scale"], *(o for kind in ("mul", "set", "add", "put") for o in _stack(out_of[kind], op))]
     # Records that overlap only in part can come out as more steps than they
     # were (one group of tokens a combination): then they stay as written.
     return out if len(out) < len(run) else run
+
+
+def _on(x, v, f, start=None):
+    """``f(x, v)``, for a number or a tensor each; ``start`` when there is no x yet."""
+    if x is None:
+        return start
+    both = isinstance(x, torch.Tensor) and isinstance(v, torch.Tensor)
+    return f(x, v.to(x.device) if both else v)
+
+
+def _put(x: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    v = v.to(x.device)
+    return torch.where(v.isnan(), x, v)
 
 
 def _single(spans: Spans) -> bool:
@@ -281,7 +308,7 @@ def decided(ops: List[WireOp], layer: int, module: str,
     """The entries of ``need`` (bounded) at a site that its ops decide without
     the model: (positions ascending, rows in fp32), or None when there are
     none. A unit is decided when a whole-width ``set`` covers it and only
-    ``add`` and ``scale`` follow on it."""
+    affine ops follow on it."""
     at_site = [o for o in ops if o.layer == layer and o.module == module]
     if not any(o.kind == "set" and o.cols is None for o in at_site):
         return None
@@ -305,14 +332,16 @@ def decided(ops: List[WireOp], layer: int, module: str,
                 rows = torch.zeros(want.numel(), v.shape[-1])
             rows[hit] = v.detach()
             known |= hit
-        elif o.cols is None and o.kind in ("add", "scale"):
+        elif o.cols is None and o.kind in AFFINE:
             both = hit & known
             if not bool(both.any()):
                 continue
             if o.kind == "scale":
                 rows[both] = rows[both] * o.scale
-            else:
-                rows[both] = rows[both] + _value_at(o, want[both]).float().cpu().detach()
+                continue
+            v = _value_at(o, want[both]).float().cpu().detach()
+            rows[both] = (_put(rows[both], v) if o.kind == "put" else
+                          rows[both] * v if o.kind == "mul" else rows[both] + v)
         else:
             known &= ~hit                            # an edit that reads the unit, or part of it
     if rows is None or not bool(known.any()):

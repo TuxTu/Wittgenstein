@@ -3,7 +3,7 @@ Monitors: a generation's hidden states, reported while it runs.
 
     g = p.generate(200)
     mon = witt.monitor(g, when=" Paris",                       # which events to report
-                       score=g[:][20].resid_post.project(u),   # values, one row per position
+                       score=g[:][20].resid_post @ u,          # values, one row per position
                        top=g[:][-1].logits.topk(5))
     for ev in mon:                    # as the engine computes them
         print(ev.step, ev.piece, ev["score"], ev.previous and ev.previous["top"])
@@ -59,7 +59,7 @@ from typing import Any, Callable, Dict, List, Optional
 import torch
 
 from .. import ir
-from ..compile import capture_key, capture_name, state_key, token_positions
+from ..compile import CaptureKey, capture_keys, state_key, token_positions
 from ..execute import LiveReads, evaluate_value
 from ..wire import TOKENS
 from .model import DELIVERING, _delivered, _leaves, _rebuild
@@ -142,11 +142,10 @@ class _Absent(Exception):
 
 
 class _Read:
-    """Where a read's rows arrive: its capture name at each layer, and its positions."""
+    """Where a read's rows arrive: its capture at each layer, and its positions."""
 
-    def __init__(self, rd: ir.Read, prompt_len: int, n_layers: int):
-        self.names = [capture_name(capture_key(rd, l))
-                      for l in ir.resolve_layers(rd.region.layers, n_layers)]
+    def __init__(self, rd: ir.Read, prompt_len: int, spec):
+        self.captures = capture_keys(rd, spec)
         self.scalar_layers = rd.region.layers.is_scalar
         self.positions = token_positions(rd.region.tokens, prompt_len)
         p = self.positions
@@ -158,11 +157,11 @@ class _Read:
             return pos in self._items
         return p.start <= pos and (p.stop is None or pos < p.stop)
 
-    def row(self, pos: int, index: Dict[str, Dict[int, torch.Tensor]]) -> torch.Tensor:
+    def row(self, pos: int, index: Dict[CaptureKey, Dict[int, torch.Tensor]]) -> torch.Tensor:
         if not self.covers(pos):
             raise _Absent
         try:
-            parts = [index[n][pos] for n in self.names]
+            parts = [index[ck][pos] for ck in self.captures]
         except KeyError:
             raise _Absent from None
         x = parts[0] if self.scalar_layers else torch.stack(parts)
@@ -190,10 +189,10 @@ class _Member:
                                      "not one, so every position has a row")
                 if rd.grad:
                     raise ValueError(f"{name}: live values carry no gradient")
-                self.reads[rd] = _Read(rd, self.prompt_len, spec.n_layers)
+                self.reads[rd] = _Read(rd, self.prompt_len, spec)
         if not self.reads:
             raise ValueError("a monitor needs a value read from the generation")
-        self.captures = {n for r in self.reads.values() for n in r.names}
+        self.captures = {ck for r in self.reads.values() for ck in r.captures}
         self.tokens: List[int] = []
         self.seen: set = set()                    # steps reported: each once per run
         self.last: Optional[Event] = None
@@ -295,7 +294,7 @@ class Monitor:
                 mb.tokens[step] = tok
             elif step >= 0:
                 mb.tokens.extend([-1] * (step - len(mb.tokens)) + [tok])
-        index = {name: dict(zip(pos.tolist(), data.unbind(0))) for name, (pos, data) in rows.items()}
+        index = {ck: dict(zip(pos.tolist(), data.unbind(0))) for ck, (pos, data) in rows.items()}
         positions = sorted(set().union(*(d.keys() for d in index.values())))
         for pos in positions:
             step = pos - mb.prompt_len

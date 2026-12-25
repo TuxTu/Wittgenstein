@@ -197,7 +197,7 @@ class ReferenceBackend:
             raise BackendError("the HF reference backend decodes greedily only")
         validate(req.program, self.spec)
         _check_supported(req.program)
-        run = _Request(req.program, self.device, self.spec.hidden_size)
+        run = _Request(req.program.by_layer(), self.device, self.spec.hidden_size)
         prompt_len, n_new = len(req.input_ids), req.max_new_tokens
         self._run = run
         try:
@@ -222,8 +222,9 @@ class ReferenceBackend:
         unreached = (set(run.ops) | set(run.reads) | set(run.sinks)) - run.visited
         if unreached:
             raise BackendError(f"sites with work were never reached: {sorted(unreached)}")
-        limit = computed_limit(prompt_len, len(output_ids))
-        return BackendResult(output_ids=output_ids, result=run.result(limit))
+        res = run.result(computed_limit(prompt_len, len(output_ids)))
+        res.reads = req.program.together(res.reads)
+        return BackendResult(output_ids=output_ids, result=res)
 
     def close(self) -> None:
         for h in self._handles:

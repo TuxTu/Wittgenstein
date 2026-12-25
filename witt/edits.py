@@ -4,8 +4,10 @@ definition; the torch and reference backends apply it as is, and the SGLang
 runtime applies it in place on its fused residual path (tested against it).
 
     set            x' = v
+    put            x' = v, and x where v is NaN    some of the features set, the rest left alone
     add            x' = x + v
-    scale          x' = s · x
+    scale          x' = s · x                      s a number
+    mul            x' = v ⊙ x                      a factor for every feature
     project_out    x' = x − (x·Bᵀ)·B               B (k, d) with orthonormal rows
     feature_set    x' = x + (v − f(x))·W_dec       SAE features clamped (witt.sae)
     feature_scale  x' = x + (s·f(x) − f(x))·W_dec
@@ -41,7 +43,7 @@ class Kind:
     and its checks (``value_problem``); the compiler and backends read the rest."""
 
     name: str
-    #: "none" (scale), "rows" (one row per position, or one for all: set, add),
+    #: "none" (scale), "rows" (one row per position, or one for all: set, put, add, mul),
     #: "basis" (directions, orthonormalized by the compiler), "matrix" (one
     #: packed fp32 matrix), "mask" (block) or "source" (feedback reads a site).
     value: str
@@ -60,8 +62,10 @@ class Kind:
 
 KIND: Dict[str, Kind] = {k.name: k for k in (
     Kind("set", "rows"),
+    Kind("put", "rows"),
     Kind("add", "rows"),
     Kind("scale", "none"),
+    Kind("mul", "rows"),
     Kind("project_out", "basis", dependent=True),
     Kind("feature_set", "matrix", dependent=True),
     Kind("feature_scale", "matrix", dependent=True),
@@ -93,7 +97,10 @@ ONLY_ON = {k: v.only_on for k, v in KIND.items() if v.only_on and v.value != "ma
 
 
 def delta(kind: str, x: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
-    """The change a dependent edit makes to rows x (n, d), fp32."""
+    """The change a dependent edit makes to rows x (n, d), fp32. ``matrix``: one
+    for all of them, or (n, k, m), one for each."""
+    if matrix.dim() == 3:
+        return torch.func.vmap(lambda row, own: delta(kind, row[None], own)[0])(x, matrix)
     x = x.float()
     if kind == "project_out":
         b = matrix.float().reshape(-1, x.shape[1])
@@ -121,13 +128,17 @@ def delta(kind: str, x: torch.Tensor, matrix: torch.Tensor) -> torch.Tensor:
 def apply(kind: str, x: torch.Tensor, value: Optional[torch.Tensor] = None,
           scale: float = 1.0) -> torch.Tensor:
     """Rows x (n, d) after the edit, in x's dtype. ``value``: (d,) or (n, d) for
-    set and add, the packed matrix for dependent edits."""
+    set, put, add and mul, the packed matrix for dependent edits."""
     if kind == "set":
         return value.to(x.dtype).expand_as(x)
+    if kind == "put":
+        return torch.where(value.isnan(), x, value.to(x.dtype))
     if kind == "add":
         return (x.float() + value.float()).to(x.dtype)
     if kind == "scale":
         return (x.float() * scale).to(x.dtype)
+    if kind == "mul":
+        return (x.float() * value.float()).to(x.dtype)
     if kind in DEPENDENT:
         return (x.float() + delta(kind, x, value)).to(x.dtype)
     raise ValueError(f"{kind} does not edit rows")

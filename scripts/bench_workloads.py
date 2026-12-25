@@ -103,7 +103,7 @@ def collection(m, args):
             t0 = time.perf_counter()
             collect(m, texts, select, tmp, batch=args.batch * 8)
             total = time.perf_counter() - t0
-        tokens = len(texts) * args.prompt
+        tokens = sum(len(m.prompt(t)) for t in texts)
         out.append(f"{label}: {tokens / total:.0f} tok/s")
     return "  ".join(out)
 
@@ -165,7 +165,6 @@ def main():
     ap.add_argument("--prompt", type=int, default=64)
     ap.add_argument("--collect", type=int, default=512)
     ap.add_argument("--engine-args", default="{}")
-    ap.add_argument("--graph-sites", default=None, help='e.g. {"resid_post": "all"}')
     args = ap.parse_args()
     import witt
     kw = {}
@@ -175,8 +174,7 @@ def main():
         engine_args = {cls.MEMORY_ARG: 0.5, **cls.QUIET}
         if args.engine == "vllm":
             engine_args["max_model_len"] = 4096
-        kw = dict(engine_args={**engine_args, **json.loads(args.engine_args)},
-                  graph_sites=json.loads(args.graph_sites) if args.graph_sites else None)
+        kw = dict(engine_args={**engine_args, **json.loads(args.engine_args)})
     m = witt.load(args.model, engine=args.engine, **kw)
     for name in args.only or WORKLOADS:
         WORKLOADS[name](m, args)                     # warm up: compile, graphs, caches

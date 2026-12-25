@@ -19,6 +19,12 @@ def run(backend, ids, program=None, n=0):
     return backend.execute([BackendRequest(ids, program or WireProgram(), max_new_tokens=n)])[0]
 
 
+def some_features(spec, g):
+    """A ``put``: numbers at a fifth of the features, NaN at the others (left alone)."""
+    v = torch.randn(spec.hidden_size, generator=g)
+    return v.masked_fill(torch.rand(spec.hidden_size, generator=g) > 0.2, float("nan"))
+
+
 def edits(spec, P, g):
     """One op of every kind, including stream edits that the torch backend folds
     into a component (resid_mid)."""
@@ -35,6 +41,10 @@ def edits(spec, P, g):
         WireOp(at(spec, 0.6), "resid_post", Positions.list([P - 1]), "set",
                value=torch.randn(spec.hidden_size, generator=g) * 3),
         WireOp(at(spec, 0.7), "mlp_out", Positions.range(0, P), "scale", scale=0.0),
+        WireOp(at(spec, 0.35), "resid_post", Positions.range(1, P), "mul",
+               value=torch.rand(P - 1, spec.hidden_size, generator=g) * 2),
+        WireOp(at(spec, 0.55), "resid_mid", Positions.range(0, P), "put", value=some_features(spec, g)),
+        WireOp(at(spec, 0.65), "mlp_out", Positions.list([0, 4]), "put", value=some_features(spec, g)),
     ]
     sae = random_sae(spec.hidden_size, g)
     d = spec.hidden_size

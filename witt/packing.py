@@ -1,8 +1,8 @@
 """
-Nested data with tensors as bytes, without pickle: a JSON header (the structure,
-each tensor replaced by a reference) and one blob holding every tensor's bytes.
+Nested data with tensors as bytes, without pickle: the structure as JSON, each
+tensor replaced by its number, and one blob holding every tensor's bytes.
 
-Loading parses the header and views tensors into the blob: no per-tensor
+Loading parses the JSON and views tensors into the blob: no per-tensor
 records, no unpickler. A tensor that appears several times is stored once and
 comes back as one object, so the sharing the client set up (one basis, one SAE
 pack for a whole batch) survives the trip to the scheduler.
@@ -17,7 +17,8 @@ from typing import Any, Dict, List, Optional
 
 import torch
 
-_LEN = struct.Struct("<Q")
+_LENS = struct.Struct("<QQ")
+_TENSOR = "__tensor__"
 
 
 def memory_key(t: torch.Tensor):
@@ -35,53 +36,48 @@ def version(t: torch.Tensor) -> Optional[int]:
     return None if t.is_inference() else t._version
 
 
+def raw(t: torch.Tensor) -> memoryview:
+    """The numbers of a CPU tensor as bytes, in order. (torch calls a single
+    element contiguous whatever its stride, 0 for a number broadcast to one
+    feature, but shows a tensor's bytes only at stride 1.)"""
+    t = t.detach().contiguous()
+    return t.as_strided((t.numel(),), (1,)).view(torch.uint8).numpy().data
+
+
 def pack(obj: Any) -> bytes:
-    """``obj`` (dicts, lists, numbers, strings, tensors) as bytes: a JSON
-    structure, then each distinct tensor's memory once (``memory_key``)."""
+    """``obj`` (dicts, lists, numbers, strings, tensors) as bytes: each distinct
+    tensor's dtype, shape and place, the structure, and each tensor's memory once
+    (``memory_key``). JSON's encoder walks the structure and asks about tensors only."""
     tensors: List[torch.Tensor] = []
-    index: Dict[Any, int] = {}
+    numbers: Dict[Any, int] = {}                       # by object, and by the memory it views
 
-    def walk(x):
-        if isinstance(x, torch.Tensor):
-            k = memory_key(x)
-            if k not in index:
-                index[k] = len(tensors)
+    def number(x) -> Dict[str, int]:
+        if not isinstance(x, torch.Tensor):
+            raise TypeError(f"cannot pack a {type(x).__name__}")
+        n = numbers.get(id(x))
+        if n is None:
+            n = numbers[id(x)] = numbers.setdefault(memory_key(x), len(tensors))
+            if n == len(tensors):
                 tensors.append(x.detach().contiguous().cpu())
-            return {"__tensor__": index[k]}
-        if isinstance(x, dict):
-            return {str(k): walk(v) for k, v in x.items()}
-        if isinstance(x, (list, tuple)):
-            return [walk(v) for v in x]
-        return x
+        return {_TENSOR: n}
 
-    structure = walk(obj)
+    structure = json.dumps(obj, default=number).encode()
     metas, offset = [], 0
     for t in tensors:
         n = t.numel() * t.element_size()
         metas.append([str(t.dtype)[6:], list(t.shape), offset, n])
         offset += n
-    header = json.dumps({"structure": structure, "tensors": metas}).encode()
-    blob = b"".join(t.reshape(-1).view(torch.uint8).numpy().tobytes() for t in tensors)
-    return _LEN.pack(len(header)) + header + blob
+    head = json.dumps(metas).encode()
+    return b"".join([_LENS.pack(len(head), len(structure)), head, structure, *(raw(t) for t in tensors)])
 
 
 def unpack(data: bytes) -> Any:
-    (n,) = _LEN.unpack_from(data, 0)
-    head = json.loads(data[_LEN.size:_LEN.size + n])
-    blob = bytearray(data[_LEN.size + n:])             # writable: the tensors view it
+    n, m = _LENS.unpack_from(data, 0)
+    head, body = _LENS.size + n, _LENS.size + n + m
+    blob = bytearray(data[body:])                      # writable: the tensors view it
     tensors = []
-    for dtype, shape, offset, nbytes in head["tensors"]:
-        raw = torch.frombuffer(blob, dtype=torch.uint8, count=nbytes, offset=offset) if nbytes \
+    for dtype, shape, offset, nbytes in json.loads(data[_LENS.size:head]):
+        flat = torch.frombuffer(blob, dtype=torch.uint8, count=nbytes, offset=offset) if nbytes \
             else torch.empty(0, dtype=torch.uint8)
-        tensors.append(raw.view(getattr(torch, dtype)).reshape(shape))
-
-    def walk(x):
-        if isinstance(x, dict):
-            if len(x) == 1 and "__tensor__" in x:
-                return tensors[x["__tensor__"]]
-            return {k: walk(v) for k, v in x.items()}
-        if isinstance(x, list):
-            return [walk(v) for v in x]
-        return x
-
-    return walk(head["structure"])
+        tensors.append(flat.view(getattr(torch, dtype)).reshape(shape))
+    return json.loads(data[head:body], object_hook=lambda d: tensors[d[_TENSOR]] if _TENSOR in d else d)

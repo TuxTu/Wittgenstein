@@ -302,10 +302,11 @@ def force(x):
 def record(func: Callable, args, kwargs, *, known: Optional[torch.Tensor] = None):
     """A torch operation over lazy tensors, recorded: an ``ActivationRef`` (or the
     structure of them an operation with several results gives, so
-    ``values, indices = x.topk(3)`` unpacks as in torch). A result that is plain
-    (``x.dim()``) is returned as it is; one whose shape depends on the data is
-    computed now. ``known``: the result's shape when the caller knows it and
-    the data cannot change it."""
+    ``values, indices = x.topk(3)`` unpacks as in torch). One that shares the
+    memory of the first argument is a view of it (``_make_view``). A result that
+    is plain (``x.dim()``) is returned as it is; one whose shape depends on the
+    data is computed now. ``known``: the result's shape when the caller knows it
+    and the data cannot change it."""
     lazies = _lazies(kwargs, _lazies(args, []))
     if not lazies:
         return func(*args, **kwargs)                     # nothing lazy: torch's own
@@ -317,8 +318,6 @@ def record(func: Callable, args, kwargs, *, known: Optional[torch.Tensor] = None
             return func(*force(args), **force(kwargs))
         res, views = known, False
     src = args[0] if args and type(args[0]) is ActivationRef else None
-    if src is not None and not (src._is_place or src._view is not None):
-        src = None                                       # only views of activations write through
     if type(res) is tuple:
         if res[0] == "value":
             return res[1]
@@ -342,13 +341,35 @@ def record(func: Callable, args, kwargs, *, known: Optional[torch.Tensor] = None
     return t
 
 
+def deferred(model, func: Callable, args, known: torch.Tensor):
+    """``func(*args)``, a function of witt's own: made now when its arguments
+    are plain; recorded when a ref is among them, or a tensor that requires grad
+    (a parameter: read when the model runs, as an optimizer left it).
+    ``known``: the result's shape."""
+    lazies = _lazies(args, [])
+    if not lazies and not _any_requires_grad(args):
+        return func(*args)
+    return ActivationRef._new(_model_of(lazies) if lazies else model, ir.Apply(func, _lower(args)),
+                              known, tuple(lazies))
+
+
+def _any_requires_grad(x) -> bool:
+    if isinstance(x, torch.Tensor):
+        return x.requires_grad
+    if isinstance(x, (list, tuple)):
+        return any(_any_requires_grad(a) for a in x)
+    return type(x) is dict and any(_any_requires_grad(a) for a in x.values())
+
+
 def _make_view(t: "ActivationRef", src: "ActivationRef", step) -> None:
-    """``t`` shares the memory of ``src``, a view of an activation (or the
-    activation itself): an in-place change of ``t`` is a change of that
-    activation (``ActivationRef._through``), and an edit of the activation shows in ``t``."""
+    """``t`` shares the memory of ``src``, an activation, a computed value or a
+    view of one: an in-place change of ``t`` is a change of that part of it, and
+    what changes it shows in ``t``."""
     root, chain = src._view if src._view is not None else (src, ())
+    known = t._view is not None and t._view[0] is root
     t._view = (root, chain + (step,))
-    address._join(t, root)
+    if not known:
+        address._join(t, root)
 
 
 def _replay(root: "ActivationRef", chain) -> "ActivationRef":
@@ -359,19 +380,6 @@ def _replay(root: "ActivationRef", chain) -> "ActivationRef":
         if index is not None:
             cur = cur[index]
     return cur
-
-
-def _write_through(base: torch.Tensor, chain, fn, args, kwargs) -> torch.Tensor:
-    """``base`` with ``fn(view, *args, **kwargs)`` applied in place to its view
-    ``chain``, out of place: what an in-place change through a view does."""
-    y = base.clone()
-    view = y
-    for func, a, k, index in chain:
-        view = func(view, *a, **k)
-        if index is not None:
-            view = view[index]
-    fn(view, *args, **kwargs)
-    return y
 
 
 _AUTOCAST_WARNED = False
@@ -459,8 +467,9 @@ class ActivationRef:
     _places = False                            # ... and every member is a place
     _family = None                             # handles showing the same memory (address.view)
     _red = None                                # pushdown.Reducible: how to reduce it where it lives
-    _affine = None                             # affine.Affine: a·x + b of a place x (assigned as edits)
-    _view = None                               # (activation, steps): a view of it (``_make_view``)
+    _view = None                               # (activation or value, steps): a view of it (``_make_view``)
+    _picked = None                             # it is x[key]: (x, key, x's versions, the calls on it if a copy)
+    _wrote = None                              # its prompts' versions after the last in-place change through it
     _grad: Optional[torch.Tensor] = None
 
     __array_priority__ = 1000                  # numpy's operators defer to a ref, as to a tensor
@@ -504,7 +513,11 @@ class ActivationRef:
 
     def __setitem__(self, key, value) -> None:
         if self._meta is None and self._why is None:
-            address.assign(address.bind(self, key), value)       # p[3, 5, "resid_post"] = v
+            ref, rest = address.bound(self, key)
+            if rest:                                             # p[3, 5, "resid_post", 7] = v
+                ref._setitem(rest, value)
+            else:                                                # p[3, 5, "resid_post"] = v
+                address.assign(ref, value)
         else:
             self._setitem(key, value)
 
@@ -518,7 +531,7 @@ class ActivationRef:
             return address.module(self, name)
         attr = getattr(torch.Tensor, name, None)
         if attr is None:
-            raise AttributeError(f"'ActivationRef' object has no attribute {name!r}")
+            raise AttributeError(f"'ActivationRef' object has no attribute {name!r}", name=name, obj=self)
         if not callable(attr):                           # a property: x.T, x.is_sparse
             return call(attr.__get__, self)
         method = _forward(attr)
@@ -530,6 +543,8 @@ class ActivationRef:
             if not self._is_address:
                 raise AttributeError(f"cannot set {name!r} of a value")
             address.assign(address.module(self, name), value)
+        elif name[:1] != "_" and self._is_address and (self.depth or 0) > 0 and not hasattr(type(self), name):
+            address.module(self, name)                   # p[3][5].resid_pots = v: says what is wrong
         else:
             object.__setattr__(self, name, value)
 
@@ -544,8 +559,9 @@ class ActivationRef:
         if self._why is not None:
             why, error = self._why
             return error(why)
-        return TypeError(f"{self!r} names no module yet, so it has no value: bind one, "
-                         f"e.g. p[tokens][layers].resid_post")
+        text = ", and its text is .text" if self.depth == 0 else ""
+        return TypeError(f"{self!r} names no module yet, so it has no value: "
+                         f"{address.completed(self)} has one{text}")
 
     # -- shape and type: known without computing ----------------------------------
     @property
@@ -612,7 +628,7 @@ class ActivationRef:
         computed from hidden states does: it is that tensor from then on. An
         activation, and a view of one, never do: hidden states are kept in the
         store (``witt.store``), and a reference holds only their address."""
-        return self._loc is None and not self._places and self._view is None
+        return not self._root._is_place
 
     def _take(self, value: torch.Tensor) -> torch.Tensor:
         """The value just computed for this ref: kept if it keeps one."""
@@ -756,7 +772,7 @@ class ActivationRef:
         v.requires_grad_(requires_grad)                  # torch's own checks (leaf variables only)
         # A trainable tensor of its own: no longer a view of an activation (a
         # step of an optimizer must not edit the model).
-        self._node, self._red, self._view, self._affine = ir.Const(v, version(v)), None, None, None
+        self._node, self._red, self._view, self._picked = ir.Const(v, version(v)), None, None, None
         return v
 
     @property
@@ -793,7 +809,7 @@ class ActivationRef:
         """As ``.data`` is: the same numbers without autograd history, sharing
         memory: a computed value's own tensor; of an activation, a view of it
         (changing it edits the activation)."""
-        held = self._held
+        held = self._held if self._view is None else None
         return held.detach() if held is not None else self.detach()
 
     @data.setter
@@ -803,7 +819,7 @@ class ActivationRef:
         held = self._held
         if held is not None:
             held.data = force(value)
-            self._mutate(lambda v: None, (), {})         # its meta and node follow the tensor
+            self._change((), lambda v: None, (), {})     # its meta and node follow the tensor
         else:
             self.copy_(value)
 
@@ -821,49 +837,86 @@ class ActivationRef:
     # -- indexing: tokens, layers, heads, a run of features narrow the place; ------------
     # -- anything else indexes the value ------------------------------------------------
     def _getitem(self, key):
-        from . import pushdown
+        from . import inplace, pushdown
+        out = None
         if self._meta is None:
-            return address.narrower(self, key)               # of an edit-only place
-        if self._group is not None:
+            out = address.narrower(self, key)                # it can be edited, not read
+        elif self._group is not None:
             out = address.group_getitem(self, key)
-            if out is not NotImplemented:
-                return out
+            out = None if out is NotImplemented else out
         elif self._loc is not None:
             out = address.view(self, key)                    # selectors stay symbolic: still a place
-            if out is not None:
+        if out is None:
+            at = address.indices(self, key)
+            out = pushdown.getitem(self, at)
+            if out is None:
+                out = record(torch.Tensor.__getitem__, (self, at), {}, known=_shape_at(self, at))
+        of_a_place = self._root._is_place
+        if type(out) is not ActivationRef:                   # x[x > 0]: computed at once
+            if not of_a_place:
                 return out
-        out = pushdown.getitem(self, key)
-        if out is not None:
-            return out
-        return record(torch.Tensor.__getitem__, (self, key), {})
+            out = constant(self._model, out)
+        if not out._is_place:
+            if _is_basic(key):                               # x[..., 5]: a view, as in torch
+                _make_view(out, self, inplace.index(key))
+            else:                                            # a list of features, a mask: a copy
+                out._view = None
+                if of_a_place:
+                    out._picked = (self, key, self._now(), ())
+        return out
 
     def _setitem(self, key, value) -> None:
-        if self._meta is None:
-            return address.assign(self._getitem(key), value)
+        from . import inplace
+        sub = address.view(self, key) if self._is_place else None      # a place of its own
+        if self._meta is None and sub is not None:
+            return address.assign(sub, value)
         if not (isinstance(value, TENSORS) or type(value) in (bool, int, float, complex)):
-            raise TypeError(f"can't assign a {_type_name(value)} to a {self.type()}")
-        self._validate(torch.Tensor.__setitem__, (key, value), {})
-        if self._is_place:
-            sub = address.view(self, key)                    # any index names entries to write
+            raise TypeError(f"can't assign a {_type_name(value)} to "
+                            f"{'an activation' if self._meta is None else 'a ' + self.type()}")
+        root, chain = self._view or (self, ())
+        self._validate(torch.Tensor.__setitem__,
+                       (address.indices(self, key) if root._is_place else key, value), {})
+        if not root._is_place:
+            if not _is_view_of(value, self, key):            # y[0] += v changed y by now
+                root._change(chain, torch.Tensor.__setitem__, (key, value), {})
+            return
+        for fn, args, kwargs in self._assigned(key, value, sub):
             if sub is not None:
-                if not address.is_current(value, sub):       # not `x[k] += v` handing x[k] back
-                    sub.copy_(value)
-                return
-            self._require_closed("an assignment through a computed index")
-            self._catch_up()
-            self._edit("set", _set_copy_of(self, key, value))
-        elif self._view is not None:
-            if not _is_view_of(value, self, key):            # not `v[k] += x` handing v[k] back
-                self._through(torch.Tensor.__setitem__, (key, value), {})
-        elif self._held is not None:
-            self._mutate(torch.Tensor.__setitem__, (key, value), {})
-        else:
-            self._become(_set_copy_of(self, key, value))
+                sub.copy_(value)
+            else:
+                inplace.change(root, (*chain, inplace.index(key)), fn, args, kwargs)
+
+    def _assigned(self, key, value, sub) -> list:
+        """The in-place calls on ``self[key]`` that ``self[key] = value`` stands
+        for: one that sets it. But ``self[key] += v`` ends in such an assignment
+        too, after the ``+=``. A place or a view was changed by then: none is
+        left. A copy (a list of features) was not: the calls made on it."""
+        from . import inplace
+        if type(value) is ActivationRef:
+            if (address.handed_back(value, sub) if sub is not None else _is_view_of(value, self, key)):
+                return []
+            src, picked, versions, calls = value._picked or (None, None, None, ())
+            if picked is key and _same_memory(src, self):
+                if value._is_place or value._view is not None:
+                    if value._wrote == value._now():
+                        return []
+                elif calls and versions == self._now():
+                    return list(calls)
+        return [(inplace.put, (value,), {})]
+
+    def _now(self) -> tuple:
+        """The versions of the prompts whose activation this is, or is a view of."""
+        return address.versions(self._root) if self._root._is_place else ()
 
     # -- in place: an edit of an activation, a change of a value ---------------------------
     @property
     def _is_place(self) -> bool:
         return self._loc is not None or self._places
+
+    @property
+    def _root(self) -> "ActivationRef":
+        """The activation, or the computed value, whose memory this is."""
+        return self if self._view is None else self._view[0]
 
     @property
     def _held(self) -> Optional[torch.Tensor]:
@@ -873,34 +926,39 @@ class ActivationRef:
         v = self._value
         return v if v is not None and self._owns else None
 
-    def _apply_inplace(self, fn, args, kwargs, *, pure, native=None) -> "ActivationRef":
+    def _apply_inplace(self, fn, args, kwargs, *, pure) -> "ActivationRef":
         """One in-place operation ``fn(self, *args, **kwargs)``, checked as torch
         checks it, wherever this tensor lives:
 
-        * an activation: the edit ``native()`` returns, (op, value, scale), when
-          the operation has one; else a ``set`` of ``pure()``, its out-of-place
-          result (which reads the activation as it is);
-        * a view of an activation (``x.T``, ``x.view(-1)``, ``x.detach()``): the
-          activation, with the change written through the view (``_through``);
-        * a computed value: that tensor, changed in place;
-        * a value not computed yet: this handle holds ``pure()`` from now on."""
+        * an activation, or a view of one (``x.T``, ``x[..., 5]``,
+          ``x.detach()``): an edit of the entries it is (``inplace.py``), which
+          acts while the model runs; of a function that depends on the numbers
+          there (``clamp_``), a ``set`` of its result on them as they are now;
+        * a computed value, or a view of one: that tensor, changed in place;
+        * a value not computed yet: its handle holds ``pure(self)``, the
+          out-of-place result, from now on."""
+        from . import inplace
         self._validate(fn, args, kwargs)
-        if self._view is not None:
-            return self._through(fn, args, kwargs)
-        if self._is_place:
-            edit = None if native is None else native()
-            if edit is not None:
-                return self._edit(*edit)
-            what = getattr(fn, "__name__", "an in-place operation")
-            self._require_closed(what)
-            if self._why is not None:                    # it would read what cannot be read
-                why, error = self._why
-                raise error(f"{what} needs the activation's own value: {why}")
-            self._catch_up()                             # it reads the activation as it is now
-            return self._edit("set", pure())
-        if self._held is not None:
-            return self._mutate(fn, args, kwargs)
-        return self._become(pure())
+        name, does = getattr(fn, "__name__", "an in-place operation"), inplace.effect(fn, args, kwargs)
+        root, chain = self._view or (self, ())
+        if root._is_place:
+            if does is None:
+                root._needs_value(name)
+                fn, args, kwargs = inplace.put, (pure(_replay(address.current(root), chain)),), {}
+            inplace.change(root, chain, fn, args, kwargs)    # advances every view of it: this one too
+            self._wrote = self._now()
+            return self
+        picked = self._picked
+        if self._why is not None:                        # a copy of what cannot be read: the call is all there is
+            if does is None:
+                raise self._why[1](f"{name} needs the activation's own value: {self._why[0]}")
+        else:
+            root._change(chain, fn, args, kwargs, pure)
+            self._wrote = ()
+        if picked is not None and does is not None:      # x[key] += v assigns this copy back
+            call = (fn, *inplace.frozen((args, kwargs)))
+            self._picked = (*picked[:3], (*picked[3], call))
+        return self
 
     def _validate(self, fn, args, kwargs) -> None:
         """Raise what torch raises for this in-place call (a value that does not
@@ -910,8 +968,9 @@ class ActivationRef:
         value is checked when it is written (``address.value_for``)."""
         if self._meta is None:
             return
+        edit = self._root._is_place
         try:
-            key = (fn, _sig(self), tuple([_sig(a) for a in args]),
+            key = (fn, edit, _sig(self), tuple([_sig(a) for a in args]),
                    tuple([(k, _sig(v)) for k, v in kwargs.items()]))
             if key in _VALID:
                 return
@@ -930,31 +989,28 @@ class ActivationRef:
                 raise IndexError(str(e)) from None
             where = self._loc.label() if self._loc is not None else f"a tensor of shape {tuple(m.shape)}"
             raise EditError(f"{getattr(fn, '__name__', 'an in-place operation')} on {where}: {e}") from None
-        _probe_dtypes(fn, m.dtype, args, kwargs)
+        _probe_dtypes(fn, m.dtype, args, kwargs, edit)
         if key is not None:
             if len(_VALID) >= 1 << 16:
                 _VALID.clear()
             _VALID.add(key)
 
-    def _through(self, fn, args, kwargs) -> "ActivationRef":
-        """An in-place change through a view of an activation, as torch writes
-        through shared memory: the activation is set to itself with
-        ``fn(view, ...)`` applied to the view, and every view of it (this one
-        too) shows the result. It reads the activation: two stages."""
-        root, chain = self._view
-        root._require_closed("an in-place change through a view of an activation")
-        root._catch_up()
-        new = record(_write_through, (root, chain, fn, args, kwargs), {}, known=root._meta)
-        root._edit("set", new)                          # advances root's views: this one too
-        return self
-
-    def _mutate(self, fn, args, kwargs) -> "ActivationRef":
-        """An in-place torch function on the computed value this handle holds."""
-        v = self._value
-        fn(v, *force(args), **force(kwargs))
-        self._node, self._red, self._keep, self._affine = ir.Const(v, version(v)), None, (), None
-        self._meta = meta_of(v)
-        return self
+    def _change(self, chain, fn, args, kwargs, pure=None) -> None:
+        """``fn`` in place on this computed value, or on the part of it that
+        ``chain`` gives (a view of it): on the tensor it holds; or, not computed
+        yet, on what this handle is from now on. Its views show the change."""
+        from . import inplace
+        if self._held is not None:
+            v = self._value
+            inplace.apply(v, *force((chain, fn, args, kwargs)))
+            self._node, self._red, self._keep, self._picked = ir.Const(v, version(v)), None, (), None
+            self._meta, self._group = meta_of(v), None
+        elif pure is not None and not chain:
+            self._become(pure(self))
+        else:
+            self._become(deferred(self._model, inplace.changed, (self, chain, fn, args, kwargs), self._meta))
+        if self._family is not None:
+            address.advance(self)
 
     def _become(self, new) -> "ActivationRef":
         """This handle now holds ``new`` (in-place on a value not computed yet)."""
@@ -968,32 +1024,27 @@ class ActivationRef:
         # What the new value reads stays alive with this handle (and so does
         # what the old one read: values recorded from it before still do).
         self._keep = tuple(k for k in new._keep if k is not self) + self._keep
-        self._node, self._value, self._red, self._affine = new._node, new._value, None, new._affine
+        self._node, self._value, self._red, self._group = new._node, new._value, None, None
+        self._picked = None                              # no longer (only) what x[key] gave
         return self
 
     def _edit(self, op: str, value=None, scale: float = 1.0) -> "ActivationRef":
-        from . import affine
         if not self._is_place:
             raise TypeError("this edit applies to an activation (p[tokens][layers].module), "
                             "not to a value computed from one")
-        native = affine.steps(self, value) if op == "set" else None
-        for step in native if native is not None else [(op, value, scale)]:
-            address.edit(self, *step)                    # x = a·x + b: scale, then add
+        address.edit(self, op, value, scale)
+        self._wrote = self._now()
         return self
 
     def _advance(self) -> None:
         address.advance(self)
 
-    def _catch_up(self) -> None:
-        """Before an in-place change that reads this activation: it shows the
-        prompt as it is now, edits made through other handles included (as a
-        tensor in memory would)."""
-        locs = [self._loc] if self._loc is not None else [m._loc for m in self._group or ()]
-        if any(loc is not None and loc.version != loc.root.version for loc in locs):
-            self._advance()
-
-    def _require_closed(self, what: str) -> None:
+    def _needs_value(self, what: str) -> None:
+        """Before an edit made from the numbers that are there: there must be some."""
         address.require_closed(self, what)
+        if self._why is not None:
+            why, error = self._why
+            raise error(f"{what} needs the activation's own value: {why}")
 
     def _inplace(self, func, name: Optional[str], args, kwargs) -> "ActivationRef":
         """Any other in-place torch function: a method (``clamp_``), a function
@@ -1005,7 +1056,8 @@ class ActivationRef:
         by_keyword = kwargs.pop("__target__", False)     # it was given as tensor=x
         if name in _RESHAPING:
             if self._held is not None and name == "detach_":
-                return self._mutate(func, args, kwargs)
+                self._change((), func, args, kwargs)
+                return self
             raise TypeError(f"{name} changes a tensor's shape, strides or autograd state in "
                             f"place, which a lazy tensor cannot: write x = x.{name[:-1]}(...)")
         if name == "requires_grad_":
@@ -1015,68 +1067,64 @@ class ActivationRef:
             with torch.no_grad():
                 _call_on(func, new, args, kwargs, by_keyword)
             return self._apply_inplace(torch.Tensor.copy_, (new,), {},
-                                       pure=lambda: constant(self._model, new),
-                                       native=lambda: ("set", new, 1.0))
+                                       pure=lambda t: constant(self._model, new))
         pure = _pure_of(func, name)
         if pure is None:
             raise TypeError(f"{name}: witt knows no out-of-place form of it to edit with")
-        return self._apply_inplace(func, args, kwargs, pure=lambda: pure(self, *args, **kwargs))
+        return self._apply_inplace(func, args, kwargs, pure=lambda t: pure(t, *args, **kwargs))
 
     def add_(self, other, *, alpha=1):
-        """x += other: at an activation, one ``add`` edit (steering)."""
-        return self._apply_inplace(
-            torch.Tensor.add_, (other,), {"alpha": alpha},
-            pure=lambda: torch.add(self, other, alpha=alpha),
-            native=lambda: ("add", other if alpha == 1 else other * alpha, 1.0))
+        """x += other: at an activation, an ``add`` (steering)."""
+        return self._apply_inplace(torch.Tensor.add_, (other,), {"alpha": alpha},
+                                   pure=lambda t: torch.add(t, other, alpha=alpha))
 
     def sub_(self, other, *, alpha=1):
-        return self._apply_inplace(
-            torch.Tensor.sub_, (other,), {"alpha": alpha},
-            pure=lambda: torch.sub(self, other, alpha=alpha),
-            native=lambda: ("add", -other if alpha == 1 else -(other * alpha), 1.0))
+        return self._apply_inplace(torch.Tensor.sub_, (other,), {"alpha": alpha},
+                                   pure=lambda t: torch.sub(t, other, alpha=alpha))
 
     def mul_(self, other):
-        """x *= other: by a number, one ``scale`` edit."""
-        return self._apply_inplace(
-            torch.Tensor.mul_, (other,), {}, pure=lambda: torch.mul(self, other),
-            native=lambda: ("scale", None, float(other)) if _is_scale(other) else None)
+        """x *= other: at an activation, a ``scale`` by a number, a ``mul`` by a tensor."""
+        return self._apply_inplace(torch.Tensor.mul_, (other,), {}, pure=lambda t: torch.mul(t, other))
 
     def div_(self, other, *, rounding_mode=None):
         kwargs = {} if rounding_mode is None else {"rounding_mode": rounding_mode}
-        return self._apply_inplace(
-            torch.Tensor.div_, (other,), kwargs, pure=lambda: torch.div(self, other, **kwargs),
-            native=lambda: (("scale", None, 1.0 / float(other))
-                            if rounding_mode is None and _is_scale(other) and other != 0 else None))
+        return self._apply_inplace(torch.Tensor.div_, (other,), kwargs,
+                                   pure=lambda t: torch.div(t, other, **kwargs))
+
+    def neg_(self):
+        return self._apply_inplace(torch.Tensor.neg_, (), {}, pure=torch.neg)
 
     def zero_(self):
         """Zero-ablation at an activation (a ``scale`` by 0)."""
-        return self._apply_inplace(
-            torch.Tensor.zero_, (), {}, pure=lambda: torch.zeros(self.shape, dtype=self.dtype),
-            native=lambda: ("scale", None, 0.0))
+        return self._apply_inplace(torch.Tensor.zero_, (), {},
+                                   pure=lambda t: torch.zeros(t.shape, dtype=t.dtype))
 
     def fill_(self, value):
-        return self._apply_inplace(
-            torch.Tensor.fill_, (value,), {}, pure=lambda: _filled(self, value),
-            native=lambda: ("set", value, 1.0))
+        return self._apply_inplace(torch.Tensor.fill_, (value,), {}, pure=lambda t: _filled(t, value))
 
     def copy_(self, src, non_blocking: bool = False):
-        """x[...] = src (broadcast): at an activation, one ``set`` edit."""
-        return self._apply_inplace(
-            torch.Tensor.copy_, (src,), {"non_blocking": non_blocking},
-            pure=lambda: _filled(self, src), native=lambda: ("set", src, 1.0))
+        """x[...] = src (broadcast): at an activation, a ``set``."""
+        return self._apply_inplace(torch.Tensor.copy_, (src,), {"non_blocking": non_blocking},
+                                   pure=lambda t: _filled(t, src))
 
     # Python's augmented assignment: what torch takes, else Python's own fallback.
     def __iadd__(self, other):
-        return self.add_(other) if _operand(other) else NotImplemented
+        return self.add_(other) if self._takes(other) else NotImplemented
 
     def __isub__(self, other):
-        return self.sub_(other) if _operand(other) else NotImplemented
+        return self.sub_(other) if self._takes(other) else NotImplemented
 
     def __imul__(self, other):
-        return self.mul_(other) if _operand(other) else NotImplemented
+        return self.mul_(other) if self._takes(other) else NotImplemented
 
     def __itruediv__(self, other):
-        return self.div_(other) if _operand(other) else NotImplemented
+        return self.div_(other) if self._takes(other) else NotImplemented
+
+    def _takes(self, other) -> bool:
+        """What torch's in-place operators take: a tensor or a number."""
+        if isinstance(other, str) and self._is_place:
+            raise TypeError(address.of_text(other, ir.fmt(address.locations(self)[0].layers)))
+        return isinstance(other, (torch.Tensor, ActivationRef, numbers.Number))
 
     # -- witt's own edits and reductions (see address.py and pushdown.py) ------------------
     def project_out_(self, directions):
@@ -1141,6 +1189,15 @@ class ActivationRef:
         from . import pushdown
         return pushdown.next_logprob(self)
 
+    def words(self, k: int = 5) -> list:
+        """The ``k`` most likely next tokens, as text, each with its probability,
+        most likely first: ``p[-1].logits.words()``. Of a residual stream
+        (``p[-1][12].resid_post.words()``): what the model would say if this
+        were its last layer (``lens``). Several tokens or layers give a list for
+        each. Looking for them runs the model, as looking at a number does."""
+        from . import words
+        return words.likely(self, k)
+
     # -- every other torch call ------------------------------------------------------
     @classmethod
     def __torch_function__(cls, func, types, args=(), kwargs=None):
@@ -1168,6 +1225,9 @@ class ActivationRef:
                     return target._inplace(func, name, (), {**rest, "__target__": True})
                 return func(*force(args), **force(kwargs))
             if not lazy_target:                          # a plain tensor changed in place
+                if isinstance(target, (list, tuple)) and _lazies(target, []):
+                    raise TypeError(f"{name} changes a list of tensors in place, which witt does not "
+                                    f"record: change each of them, x += v")
                 return func(*force(args), **force(kwargs))
             name = _AUGMENTED.get(name, name)
             method = _NATIVE.get(name)
@@ -1210,9 +1270,11 @@ def _forward(func):
     return method
 
 
-#: The in-place methods with an edit of their own at an activation.
+#: The in-place methods with an edit of their own at an activation, and torch's other names for them.
 _NATIVE = {name: getattr(ActivationRef, name)
-           for name in ("add_", "sub_", "mul_", "div_", "zero_", "fill_", "copy_", "requires_grad_")}
+           for name in ("add_", "sub_", "mul_", "div_", "neg_", "zero_", "fill_", "copy_", "requires_grad_")}
+_NATIVE.update(subtract_=ActivationRef.sub_, multiply_=ActivationRef.mul_, divide_=ActivationRef.div_,
+               true_divide_=ActivationRef.div_, negative_=ActivationRef.neg_)
 
 #: Python's operators: each is the torch function a tensor's operator reports
 #: (``x + y`` is ``torch.Tensor.add``), so that one rule covers both spellings.
@@ -1253,16 +1315,11 @@ def _into(func, args, kwargs):
 def _op(func, args, kwargs):
     """A torch call on lazy tensors: a reduction where the activation lives when
     one fits (``pushdown``), else recorded as it is."""
-    from . import affine, pushdown
+    from . import pushdown
     if _AUTOCAST_WARNED is False and _autocast_on():
         _warn_autocast()
     out = pushdown.rewrite(func, args, kwargs)
-    if out is None:
-        out = record(func, args, kwargs)
-    rule = affine.RULES.get(func)
-    if rule is not None and type(out) is ActivationRef:
-        out._affine = rule(args, kwargs, out)
-    return out
+    return record(func, args, kwargs) if out is None else out
 
 
 #: In-place calls already checked on meta tensors, by argument signature.
@@ -1276,11 +1333,18 @@ _FILLS = frozenset({"normal_", "uniform_", "random_", "exponential_", "geometric
                     "log_normal_", "cauchy_", "bernoulli_"})
 
 
-def _probe_dtypes(fn, dtype: torch.dtype, args, kwargs) -> None:
+def _probe_dtypes(fn, dtype: torch.dtype, args, kwargs, edit: bool = False) -> None:
     """What meta tensors do not check: whether the operation is implemented
     for these dtypes and its result can be held (``x &= 1`` of floats,
     ``x += 1j``). Run on one-element tensors of the same dtypes; an error of
-    any other kind (one element is not a shape the call accepts) is no answer."""
+    any other kind (one element is not a shape the call accepts) is no answer.
+    ``x[[1, 2]] = v`` wants v in x's dtype, unless x is an activation
+    (``edit``): the engine casts what is written there."""
+    if fn is torch.Tensor.__setitem__:
+        if not edit:
+            _probe_picked(dtype, *args)
+        return
+
     def small(a):
         if isinstance(a, TENSORS):
             return torch.zeros((), dtype=a.dtype)
@@ -1296,6 +1360,18 @@ def _probe_dtypes(fn, dtype: torch.dtype, args, kwargs) -> None:
             raise EditError(str(e)) from None
     except Exception:  # noqa: BLE001 — a shape this probe cannot stand in for
         pass
+
+
+def _probe_picked(dtype: torch.dtype, key, value) -> None:
+    parts = [k for k in (key if isinstance(key, tuple) else (key,)) if isinstance(k, (list, *TENSORS))]
+    picked = [k for k in parts if isinstance(k, list) or k.dim()]
+    if picked and isinstance(value, TENSORS):
+        mask = isinstance(picked[0], TENSORS) and picked[0].dtype == torch.bool
+        try:
+            torch.zeros(2, dtype=dtype)[torch.ones(2, dtype=torch.bool) if mask else [0, 1]] = \
+                torch.zeros(2 if value.numel() > 1 else (), dtype=value.dtype)
+        except RuntimeError as e:
+            raise EditError(str(e)) from None
 
 
 def _call_on(func, target: torch.Tensor, args, kwargs, by_keyword: bool = False) -> None:
@@ -1353,33 +1429,66 @@ def _is_scale(x) -> bool:
     return _is_real(x)
 
 
-def _operand(x) -> bool:
-    """What torch's in-place operators take: a tensor or a number."""
-    return isinstance(x, (torch.Tensor, ActivationRef, numbers.Number))
-
-
 def _type_name(x) -> str:
     t = type(x)
     return t.__name__ if t.__module__ == "builtins" else f"{t.__module__}.{t.__name__}"
 
 
+def _is_number(k) -> bool:
+    """An integer still to be computed (``x.argmax()``), as an index."""
+    return type(k) is ActivationRef and k._meta is not None and not k.dim() \
+        and k.dtype != torch.bool and not k.is_floating_point()
+
+
+def _is_basic(key) -> bool:
+    """An index torch gives a view for: integers and slices, no list and no mask."""
+    return all(k is None or k is Ellipsis or type(k) is slice or _is_number(k) or address._index(k) is not None
+               for k in (key if type(key) is tuple else (key,)))
+
+
+def _shape_at(t: "ActivationRef", key) -> Optional[torch.Tensor]:
+    """The shape of ``t[key]`` where only integers in ``key`` are still to be
+    computed (None otherwise): it is that of any other integer."""
+    parts = key if type(key) is tuple else (key,)
+    if not any(type(k) is ActivationRef for k in parts) or not all(
+            _is_number(k) for k in parts if isinstance(k, ActivationRef)) or _lazies([
+                k for k in parts if type(k) is slice], []):
+        return None
+    return meta_of(t._meta[tuple([0 if type(k) is ActivationRef else _to_meta(k) for k in parts])])
+
+
+def _same_memory(a, b) -> bool:
+    """Whether two handles are of the same activation, or the same view of it."""
+    if a is b:
+        return True
+    if type(a) is not ActivationRef:
+        return False
+    (x, steps), (y, others) = a._view or (a, ()), b._view or (b, ())
+    if len(steps) != len(others) or any(s is not o for s, o in zip(steps, others)):
+        return False
+    if x is y:
+        return True
+    if not (x._is_place and y._is_place):
+        return False
+    m, n = address.locations(x), address.locations(y)
+    return len(m) == len(n) and all(p.same_place(q) for p, q in zip(m, n))
+
+
 def _is_view_of(value, base: "ActivationRef", key) -> bool:
-    """Whether ``value`` is ``base[key]`` (``key`` None: ``base.detach()``)
-    as a view of the same activation: assigning it back changes nothing."""
-    if type(value) is not ActivationRef or value._view is None:
+    """Whether ``value`` is ``base[key]`` (``key`` None: ``base.detach()``), a
+    view of the same activation, just changed in place through ``value``: how
+    ``x[..., 5] += v`` ends, after the ``+=``. Nothing is left to do."""
+    if type(value) is not ActivationRef or value._view is None or value._wrote != value._now():
         return False
-    root, chain = base._view if base._view is not None else (base, ())
-    vroot, vchain = value._view
-    if vroot is not root or len(vchain) != len(chain) + 1 or any(
-            a is not b for a, b in zip(vchain, chain)):
+    root, chain = value._view
+    func, args, kwargs, index = chain[-1]
+    before = ActivationRef._new(root._model, None, None)             # what it is a view of, by its last step
+    before._view = (root, chain[:-1])
+    if not _same_memory(before if chain[:-1] else root, base):
         return False
-    func, args, kwargs, index = vchain[-1]
     if key is None:
         return func is torch.Tensor.detach
-    try:
-        return func is torch.Tensor.__getitem__ and bool(args == (key,))
-    except (RuntimeError, TypeError, ValueError):
-        return False
+    return func is torch.Tensor.__getitem__ and _is_basic(key) and args[0] == key
 
 
 def _numpy_ready(v: torch.Tensor) -> torch.Tensor:
@@ -1396,17 +1505,6 @@ def _get(func, t: ActivationRef):
     if name in _OF_A_REF:
         return _OF_A_REF[name]
     return func(t._m)                                    # by shape and dtype: is_sparse, nbytes
-
-
-def _set_copy(x: torch.Tensor, key, value) -> torch.Tensor:
-    """``x`` with ``x[key] = value`` applied, out of place."""
-    y = x.clone()
-    y[key] = value
-    return y
-
-
-def _set_copy_of(t: ActivationRef, key, value) -> ActivationRef:
-    return record(_set_copy, (t, key, value), {}, known=t._meta)
 
 
 def _autograd_grad(outputs, inputs, grad_outputs=None, retain_graph=None, create_graph=False,

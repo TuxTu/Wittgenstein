@@ -133,7 +133,7 @@ A00 ─ A01 ─ A02 ─ A03 ─ A04 ─┬─ A05 ─┬─ A08 ─ A09 ─ A10 
 |---|---|---|---|
 | [A00](00-setup.md) | Setup and a tour of the layers | 1-2 | tour |
 | [A01](01-addresses.md) | Addresses: selectors, sites and the IR | 2-3 | rebuild, extend: boolean masks |
-| [A02](02-frontend.md) | The lazy front end | 3-4 | rebuild, extend: `Prompt.find` |
+| [A02](02-frontend.md) | The lazy front end | 3-4 | rebuild |
 | [A03](03-plan.md) | The compiler, part 1: `plan()` | 3-4 | rebuild, extend: identical states run once |
 | [A04](04-wire.md) | The compiler, part 2: `lower()`, the wire format and the resolver | 3-4 | rebuild, extend: one write for the same value |
 | [A05](05-edits.md) | Edits: one definition, every backend | 3-4 | rebuild, extend: `reflect` |

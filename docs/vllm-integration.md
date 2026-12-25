@@ -24,7 +24,7 @@ vLLM mixes `WorkerExtension` into its worker class in every worker process
 | RPC | when | what |
 |---|---|---|
 | `witt_install` | once, after the engine starts | wraps this worker's model runner (below) |
-| `witt_take` | once per call, after `generate` returns | assembles the call's captures; returns manifests |
+| `witt_take` | once per call, after `generate` returns | writes the call's captures to the store; returns manifests |
 
 `witt_install` wraps (`vllm.v1.worker.gpu.model_runner`):
 
@@ -91,17 +91,17 @@ final soft-capping), from the final norm's output.
    plan per forward, in plain integers, grouped across requests.
 3. The hooks apply edits and gather reads; after the forward, all of its reads
    leave the GPU in one copy to pinned memory, with one event.
-4. After `generate` returns, `witt_take` assembles each request's captures in
-   position order: inline in the RPC's reply up to 64 KiB, else one store file
-   for the call. Under tensor parallelism rank 0 returns the captures, and any
+4. After `generate` returns, `witt_take` writes one store file for the call: the
+   tensors as they left the GPU, and whose rows are where. The client cuts out
+   each read. Under tensor parallelism rank 0 returns the captures, and any
    rank's error fails the request.
 
-Live reads (a monitor's) leave while the request runs, as on SGLang
-(`docs/sglang-integration.md` §3): the runtime takes the forward's
-`InputBatch.input_ids` rows in `prepare_inputs`, and a thread in the worker
-process writes each forward's live rows and tokens to the store once their
-copy is done; `witt_take` waits for those writes, so they reach the client's
-reader before the results.
+Live reads (a monitor's), and others when there is much of them, leave while
+the engine runs, as on SGLang (`docs/sglang-integration.md` §3): a thread in the
+worker process writes them to the store once their copy is done, and
+`witt_take` waits for those writes, so they reach the client before the results.
+For a live read the runtime also takes the forward's `InputBatch.input_ids` rows,
+in `prepare_inputs`.
 
 Next-token log-probabilities are vLLM's own (`logprobs=0`,
 `prompt_logprobs=0`; vLLM's default `raw_logprobs`, before temperature), from
@@ -115,8 +115,7 @@ least one token, so a prefill-only request samples one, which is dropped.
 
 | feature | behaviour |
 |---|---|
-| `torch.compile`, CUDA graphs (on by default) | instrumented steps run the eager forward; other steps keep both |
-| `graph_sites` (opt-in) | the model is not compiled (`compilation_config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}`); `witt_install` captures the decode graphs again with the resident sites' buffers in; a step whose witt requests only add and read at resident sites replays its graph (§4.1) |
+| `torch.compile`, CUDA graphs (on by default) | a step without work keeps both; a decode step with work replays a graph of witt's (§4.1), after a few eager steps of its kind; a prefill with work runs the eager forward |
 | async scheduling (on by default) | unaffected: edits and reads are stream-ordered with the forward |
 | chunked prefill | each chunk is one forward; positions come from `num_computed_tokens` |
 | stopping early | as on SGLang (`docs/sglang-integration.md` §4): a step whose requests all only read ends after the deepest layer they need. vLLM samples a token for every request; a reading one's is thrown away |
@@ -125,35 +124,34 @@ least one token, so a prefill-only request samples one, which is dropped.
 | tensor parallelism | sharded sites (`attn_z`, `mlp_act`, the vocabulary-parallel head) are gathered; each rank applies its part of an edit |
 | sleep mode | `release`/`resume` (rollout and gradients on one GPU), with `enable_sleep_mode=True` |
 
-### 4.1 Graph-resident decode edits
+### 4.1 Decode graphs with edits and reads in them
 
-The mechanism is SGLang's (`sglang-integration.md` §4.1, `serving/graph.py`):
-each resident site gets a delta buffer added to it and a capture buffer it is
-copied into, both recorded into every decode graph. Two things differ on vLLM:
+As on SGLang (`sglang-integration.md` §4.1, `serving/graph.py`): when a few decode
+steps of one kind have run eagerly, a graph that holds their edits' arithmetic
+and their reads is recorded, and later steps of that kind replay it.
+`vllm/graphs.py` is vLLM's part. What differs:
 
-* The hooks must be in the forward vLLM captures, and a torch.compile'd
-  forward was traced before they existed. With graph sites the model is
-  therefore not compiled, and its FULL decode graphs are captured again at
-  `witt_install`, through the hooks, with `Runtime.capture_ctx`.
+* The graph has a descriptor of its own in `ModelCudaGraphManager`, vLLM's for
+  that batch size plus a label. The manager's own `capture` records it, on its
+  dummy batch, while the engine serves.
+* A forward compiled by `torch.compile` was traced before witt's hooks existed.
+  So the recording runs the model's Python forward, with the kernels of an
+  eager step. vLLM's own graphs stay as they are, compiled.
 * vLLM's V2 runner picks a step's graph (`dispatch_cg_and_sync_dp`) before
   `prepare_inputs` lays out its batch. The choice is made from the programs
-  alone: a step keeps its graph when every witt request it schedules only adds
-  and reads at resident sites (`VLLMRuntime.resident`). The deltas are written
-  once `prepare_inputs` has given the rows, the reads gathered after the
-  replay. A prefill, or a batch larger than the largest graph, runs the same
-  hooks eagerly.
+  alone, and the values are written into the buffers at that point.
 
-Clean requests replay graphs whose deltas are zero: bitwise unchanged
-(`test_clean_requests_after_resident_edits_are_unaffected`).
+A step without work replays vLLM's own compiled graph: ordinary requests get the
+same tokens as before any edit ran, to the bit.
 
 ## 5. Scope and limitations
 
 * The V2 model runner only (vLLM's default when Triton is available); the
   deprecated V1 runner is refused at start.
 * Speculative decoding, pipeline, data and context parallelism are refused.
-* Without `graph_sites`, an instrumented step runs eagerly, and so do the
-  clean requests that share its batch. With them, only steps with other work
-  (sets, dependent edits, reads elsewhere) do.
+* An ordinary request that shares a step with an edited one runs in witt's graph,
+  or eagerly, with it: other kernels than vLLM's compiled forward, so in bf16 a
+  near tie between two tokens may fall the other way.
 * `attn_pattern` is never formed by vLLM's attention kernels; the compiler
   routes it to the torch backend, as on SGLang.
 * A model path that bypasses an anchored module (e.g. a MoE runner that fuses
@@ -163,15 +161,23 @@ Clean requests replay graphs whose deltas are zero: bitwise unchanged
 ## 6. Verification
 
 See §8 of `sglang-integration.md` for the suite; the same `tests/test_serving.py`,
-`test_graph_resident.py`, `test_frontend.py` and `test_memory_release.py` run on
-vLLM with `WITT_SERVING=vllm` (`scripts/test_families.sh`), under the default
+`test_engine_graphs.py`, `test_frontend.py`, `test_meaning.py` and
+`test_memory_release.py` run on vLLM with `WITT_SERVING=vllm`
+(`scripts/test_families.sh`), under the default
 configuration (torch.compile, CUDA graphs, async scheduling, prefix cache) and
 the conservative one (all off), on the 12 tiny families and Qwen3-0.6B.
 
 Found on the way, and fixed: vLLM forks its workers unless told otherwise
 (`VLLM_WORKER_MULTIPROC_METHOD=spawn`); its recurrent state is bf16 by default
 (now fp32: `mamba_ssm_cache_dtype`); a custom op that picks its own kernel at
-construction (Qwen3-Next's gated delta rule) must keep it in eager steps.
+construction (Qwen3-Next's gated delta rule) must keep it in eager steps; and
+an uncompiled step makes a rotary table of fp32 one of the model's dtype, in
+place of the table vLLM's recorded graphs read, whose memory is then given to
+others (gpt-oss: wrong tokens some steps later, or an illegal memory access).
+Uncompiled steps have tables of their own now (`OwnTables`). And PyTorch frees
+cuBLAS's scratch buffer with any one graph it destroys, while the other graphs,
+vLLM's own included, still write there; witt frees its graphs itself
+(`docs/sglang-integration.md` §4.1).
 
 Numerics, not bugs, and how the tests tell them apart: vLLM's kernels drift
 more than SGLang's on a few deep rows (the chunked-prefill bound is the clean
@@ -183,24 +189,7 @@ replay test compares the rows routed alike. Open: on a 1g.10gb MIG slice the
 last row of a gpt-oss latent generation was 38% off its replay, which a full
 A100 does not reproduce.
 
-Throughput (Qwen3-0.6B, one A100-80GB, batch 32, 128-token prompts, 64 new
-tokens; `scripts/bench.py`):
-
-| configuration | clean | steer 1 layer | steer every layer |
-|---|---|---|---|
-| default (compiled; steered steps eager) | 27,417 tok/s | 4,117 (6.68×) | 3,495 (7.87×) |
-| `enforce_eager` | 4,795 tok/s | 4,511 (1.06×) | 3,710 (1.29×) |
-| `graph_sites` (no compile, FULL decode graphs) | 23,039 tok/s | **22,684 (1.02×)** | **13,911 (1.66×)** |
-
-Monitoring (`witt.monitor`, `scripts/bench_monitor.py`, same batch, a
-projection at layer 14 on every generated position, reported live against read
-at the end): eager 1,361 → 1,325 tok/s (1.027×), graph-resident 7,520 → 7,407
-tok/s (1.015×); events arrive from 60 ms to 257 ms of a 270 ms run.
-
-Prefill-only (512-token prompts): 1.03–1.14× for one steered layer in every
-configuration. "Every layer" with four resident modules per layer pays one add
-and one capture copy per site per step; resident sites limited to the ones a
-program uses cost less.
+What a run through witt takes next to vLLM alone is in [performance.md](performance.md).
 
 ## 7. Upgrading vLLM
 

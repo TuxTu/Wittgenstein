@@ -31,6 +31,22 @@ def test_set_add_scale(x):
     assert _close(edits.apply("scale", x, None, 0.0), torch.zeros_like(x))
 
 
+def test_mul_has_a_factor_for_every_feature(x):
+    v, V = torch.randn(D), torch.randn(5, D)
+    assert _close(edits.apply("mul", x, v), x * v) and _close(edits.apply("mul", x, V), x * V)
+    assert torch.equal(edits.apply("mul", x, torch.ones(D)), x)
+
+
+def test_put_sets_where_it_has_a_number(x):
+    v = torch.full((D,), float("nan"))
+    v[2], v[5] = 7.0, -float("inf")
+    for state in (x, x.bfloat16()):
+        y = edits.apply("put", state, v)
+        named = torch.tensor([i in (2, 5) for i in range(D)])
+        assert y.dtype == state.dtype and torch.equal(y[:, ~named], state[:, ~named])      # bit for bit
+        assert torch.equal(y[:, named].float(), v[named].expand(5, 2))
+
+
 def test_arithmetic_is_fp32_and_the_result_keeps_the_dtype(x):
     xb, v = x.bfloat16(), torch.randn(D)
     y = edits.apply("add", xb, v)

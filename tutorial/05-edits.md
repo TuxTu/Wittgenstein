@@ -22,7 +22,8 @@ through the layers. It follows the recipe in `docs/framework-design.md` §8.
 3. `witt/lowrank.py` and `witt/sae.py` (`editor`, `feature_delta`): how a
    whole intervention travels as one packed fp32 matrix.
 4. The in-place methods of `witt.ActivationRef` (`frontend/ref.py`: `add_` … `block_`, `_edit`,
-   `_inplace`) and `address.edit` / `Prompt._write`: how each becomes one `ir.Patch`.
+   `_inplace`), `frontend/inplace.py` (which kind, and which entries), and
+   `address.write` / `Prompt._patch`: how each becomes one `ir.Patch`.
 5. Where backends apply edits:
    * torch: `backends/torch/forward.py::_edit` (out of place);
    * reference: `backends/reference.py::_Request.visit` (in place, plain indexing);
@@ -37,8 +38,9 @@ through the layers. It follows the recipe in `docs/framework-design.md` §8.
 1. Arithmetic is fp32 and the result is cast back to the site's dtype. Why
    not compute in bf16 on a bf16 engine?
 2. Why does `apply_stream` handle `set` by writing the target into `c` and
-   zeroing `r`, and `scale` by scaling both, while every other edit changes
-   `c` only?
+   zeroing `r`, and `scale` and `mul` by scaling both, while the edits that
+   add a change (`add`, every `DEPENDENT` one) touch `c` only? Which of the
+   two does `put` follow, and where?
 3. A `DEPENDENT` edit needs no code in the engine kernels. Why not? What does
    "dependent" mean, and why is its value one packed matrix?
 4. `logits` is `READ_ONLY`, and `attn_pattern` takes only `block`. Give the reason for each.
@@ -56,8 +58,9 @@ blanks `edits.apply`, `edits.delta` and `edits.site_problem`. The module
 docstring has every formula, and `tests/tutorial/test_a05_edits.py` states
 them as tests. Notes:
 
-* `apply(kind, x, value, scale)` returns rows in `x`'s dtype; `set` takes a
-  `(d,)` or `(n, d)` value; dependent kinds are `x + delta(kind, x, value)`.
+* `apply(kind, x, value, scale)` returns rows in `x`'s dtype; `set`, `put`, `add`
+  and `mul` take a `(d,)` or `(n, d)` value; `put` leaves a feature alone where
+  its value is NaN, bit for bit; dependent kinds are `x + delta(kind, x, value)`.
 * `delta` dispatches on kind. Reuse `lowrank.delta` and `sae.feature_delta`;
   don't restate them.
 * `site_problem` returns the reason as a string (or None); the compiler, the

@@ -28,7 +28,7 @@ import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from .carry import Moved, hand_on
-from .roots import Generation, Prompt, Span
+from .roots import Generation, Prompt, Span, short
 
 #: Where a message says how it was arrived at, in the templates' names for it.
 _REASONING = ("reasoning_content", "reasoning", "thinking")
@@ -38,9 +38,15 @@ _MARK = "\ue000{}\ue001"                                 # stands for a text whi
 class Chat(Prompt):
     """A prompt from chat messages through the tokenizer's template; each message is a Span."""
 
-    def __init__(self, model, messages: List[Dict[str, Any]], *, add_generation_prompt: bool = True,
+    def __init__(self, model, messages: Union[str, List[Dict[str, Any]]], *, add_generation_prompt: bool = True,
                  **template_kwargs):
+        """``messages``: dicts of a role and a content, or a text: one message of the user."""
         tok = model.tokenizer
+        if isinstance(messages, str):
+            messages = [{"role": "user", "content": messages}]
+        elif isinstance(messages, dict) or not all(isinstance(m, dict) and "role" in m for m in messages):
+            raise TypeError('a chat is a list of messages, [{"role": "user", "content": "Hello"}, ...], or a text, '
+                            "which is one message of the user (c.add_user(text) adds another)")
 
         def render(ms) -> str:
             return tok.apply_chat_template(ms, tokenize=False, add_generation_prompt=add_generation_prompt,
@@ -70,7 +76,8 @@ class Chat(Prompt):
         return q
 
     def __repr__(self) -> str:
-        return f"Chat({self.id} @v{self.version}, {len(self.messages)} messages, {len(self)} tokens)"
+        said = [f"{m['role']}: {short(str(m.get('content') or ''))}" for m in self.chat_messages]
+        return ",\n     ".join([f"Chat({self.id} @v{self.version}, {len(self)} tokens", *said]) + ")"
 
     # -- the messages -------------------------------------------------------------------
     def role(self, name: str) -> List[Span]:

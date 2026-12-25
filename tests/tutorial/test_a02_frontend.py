@@ -61,6 +61,7 @@ def test_an_index_of_an_activation_is_a_place_when_it_names_one(fm):
     assert place(x[2]) == (ir.Index(2), ir.Slice(1, 3), None, (2, d))
     assert place(x[-1]) == (ir.Index(len(p) - 1), ir.Slice(1, 3), None, (2, d))
     assert place(x[1:3]) == (ir.Slice(1, 3), ir.Slice(1, 3), None, (2, 2, d))
+    assert place(x[::2]) == (ir.Items([0, 2, 4]), ir.Slice(1, 3), None, (3, 2, d))
     # A list of distinct tokens or layers is still a place: selectors stay symbolic.
     assert place(x[[0, 2]]) == (ir.Items([0, 2]), ir.Slice(1, 3), None, (2, 2, d))
     assert place(x[1:5][[3, 0]]) == (ir.Items([4, 1]), ir.Slice(1, 3), None, (2, 2, d))   # composed
@@ -75,10 +76,10 @@ def test_an_index_of_an_activation_is_a_place_when_it_names_one(fm):
     assert (z[:, 1]._loc.cols, tuple(z[:, 1].shape)) == ((hd, 2 * hd), (len(p), hd))
     assert (z[:, 1:3]._loc.cols, tuple(z[:, 1:3].shape)) == ((hd, 3 * hd), (len(p), 2, hd))
     assert (z[2, 1, :4]._loc.cols, tuple(z[2, 1, :4].shape)) == ((hd, hd + 4), (4,))
-    # Not places: the value is indexed (and the shape is torch's); x[::2] and
+    # Not places: the value is indexed (and the shape is torch's); x[..., 3] and
     # x[None] are views of the activation (they write through), not places.
-    assert x[::2]._view is not None and x[None]._view is not None and x[[0, 0]]._view is None
-    for value, shape in ((x[..., 3], (len(p), 2)), (x[::2], (3, 2, d)), (x[None], (1, len(p), 2, d)),
+    assert x[..., 3]._view is not None and x[None]._view is not None and x[[0, 0]]._view is None
+    for value, shape in ((x[..., 3], (len(p), 2)), (x[None], (1, len(p), 2, d)),
                          (x[[0, 1], [0, 1]], (2, d)), (z[..., :4], (len(p), H, 4))):
         assert isinstance(value, witt.ActivationRef) and value._loc is None and tuple(value.shape) == shape
     with pytest.raises(IndexError):
@@ -117,8 +118,9 @@ def test_recording_gives_shapes_structures_and_plain_results(fm):
     assert type(top) is torch.return_types.topk and top.values.shape == top.indices.shape == (len(p), 3)
     assert top.indices.dtype == torch.int64 and top.values._node.fn.__name__ == "getitem"
     assert torch.numel(h) == len(p) * fm.d_model                 # a plain result: returned as it is
-    picked = h[h > 0]                                            # its shape depends on the numbers
+    picked = (h + 1)[h > 0]                                      # its shape depends on the numbers: made now
     assert type(picked) is torch.Tensor and picked.dim() == 1
+    assert h[h > 0]._value is not None                           # so here; a ref, for h[h > 0] += 1 to edit h
     with pytest.raises(RuntimeError):
         h + torch.zeros(5)                                       # a shape error, on this line
     other = witt.load(fm.path, engine=fm.engine, dtype=fm.dtype, device=fm.device)
@@ -129,7 +131,7 @@ def test_recording_gives_shapes_structures_and_plain_results(fm):
 def test_shapes_unknown_until_the_run(fm):
     d = fm.d_model
     p = fm.prompt("one two three")
-    with pytest.raises(witt.CompileError, match="read them through the generation"):
+    with pytest.raises(witt.CompileError, match="read them in the generation"):
         p[witt.GEN][1].resid_post.shape       # positions only a generation computes
     assert p[witt.ALL][1].resid_post.shape == (len(p), d)   # a prompt's read: its own positions
     g = p.generate(4)

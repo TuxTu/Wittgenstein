@@ -90,7 +90,7 @@ def resolve_layers(s: Sel, n: int) -> Tuple[int, ...]:
     else:
         out = tuple(i + n if i < 0 else i for i in s.items)
     if any(not 0 <= i < n for i in out):
-        raise SiteError(f"layer {fmt(s)} out of range for {n} layers")
+        raise SiteError(f"layer {fmt(s)} out of range: this model has {n} layers, 0 to {n - 1}")
     if len(set(out)) != len(out):
         raise SiteError(f"layers {fmt(s)} name a layer twice in a {n}-layer model")
     return out
@@ -132,7 +132,8 @@ def sel(key) -> Sel:
     try:
         return Index(operator.index(key))          # numpy integers and the like
     except TypeError:
-        raise TypeError(f"cannot select with {type(key).__name__}") from None
+        whole = ": tokens and layers are counted in whole numbers (7 // 2 is one)" if isinstance(key, float) else ""
+        raise TypeError(f"cannot select with {type(key).__name__}{whole}") from None
 
 
 _MASK = ("a boolean mask is not a selector (its True and False would be read as positions 1 "
@@ -294,7 +295,8 @@ class Mark:
 @dataclass(frozen=True)
 class Patch:
     """One edit (``witt.edits``), as it is recorded on its prompt: once, for
-    its whole region. ``value`` is the new value (set), the delta (add), the
+    its whole region. ``value`` is the new value (set; put: NaN where the
+    activation is left alone), the delta (add), the factors (mul), the
     direction(s) to remove (project_out), a packed matrix or a mask; ``scale``
     is the factor (scale). ``mark`` is which edit it is."""
 

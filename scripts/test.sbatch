@@ -30,6 +30,7 @@ witt_python -c "import witt; print('witt from', witt.__file__)"
 witt_python -m pytest -q -rs "$WITT_CODE/tests/" "$@" || status=1
 echo "=== frontend on the $WITT_SERVING engine ==="
 WITT_ENGINE=$WITT_SERVING witt_python -m pytest -q -rs "$WITT_CODE/tests/test_frontend.py" "$@" || status=1
+WITT_ENGINE=$WITT_SERVING witt_python -m pytest -q -rs "$WITT_CODE/tests/test_meaning.py" "$@" || status=1
 WITT_ENGINE=$WITT_SERVING witt_python -m pytest -q -rs "$WITT_CODE/tests/test_memory_release.py" "$@" || status=1
 echo "=== conservative engine configuration ($WITT_SERVING) ==="
 # The model's own engine args (WITT_ENGINE_ARGS, if any) plus all of them off.

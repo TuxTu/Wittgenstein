@@ -12,25 +12,34 @@ Lifecycle of one instrumented request (the client gave it a witt id):
 3. end of each forward               -> copy that forward's captures to pinned
    host memory in one transfer on the forward stream and record an event, so
    GPU memory never accumulates captures;
-4. request finished                  -> wait on those events, assemble the
-   captures in position order, return them inline or via the store.
+4. requests finished                 -> wait on those events and write the
+   tensors to the store as they are, one file, with whose rows are where
+   (``store.Rows``). The client cuts out each read.
 
-Live reads (a monitor's) also leave as they are computed: at the end of each
-forward their rows, and the input token at each of their positions, go to a
-background thread (``LiveStream``) that waits for that forward's copy and
-writes them to the store as one file. The engine never waits for it; a
-finishing request waits until its rows are written, so they reach the client
-before its result does.
+Rows also leave while the engine runs. Those of live reads (a monitor's) do at
+the end of each forward, with the input token at each of their positions; those
+of the other reads each time there are ``AHEAD`` bytes of them, so that little
+is left at the end and the host holds little. A background thread (``Sender``)
+waits for their copies and writes them to the store. The engine never waits for
+it; a finishing request waits until its rows are written, so they reach the
+client before its result does. Every row leaves once.
 
 What an adapter provides: the forward's layout (``begin_forward``: which witt
 request each batch slot holds, and its first row, first position and row
 count), when requests finish (``finish_many``), and, by overriding, how the
 model's layers are found (``find_layers``), the tensor-parallel group
-(``parallel``, ``gather``). Everything else is here.
+(``parallel``, ``gather``, ``agreed``), and how the engine records a decode
+graph (``graph_sizes``, ``record_graph``, ``drop_graph``). Everything else is
+here.
 
-Hot path. Each forward is planned once, on the CPU in plain integers, and its
-work grouped across requests (``forward.py``, which also holds the in-place
-kernels). All reads of a forward leave the GPU in one copy.
+Hot path. A forward is planned on the CPU in plain integers, and its work
+grouped across requests (``forward.py``, which also holds the in-place kernels).
+A decode step like the one before it is not planned again, nor are its reads
+handed out one by one (``Steady``, ``Tape``): it costs the same however much is
+edited and read. A forward in which no request has work gets no context: the
+engine runs it as if witt were not there. A decode step with work replays a CUDA
+graph that holds its edits and reads (``graph.py``). All reads of a forward leave
+the GPU in one copy.
 
 Hard rule: nothing here may raise into the engine. A failure marks the affected
 request as errored (it then runs unmodified) and is reported back to the client.
@@ -63,7 +72,6 @@ import logging
 import os
 import queue
 import threading
-import time
 import traceback
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -73,21 +81,20 @@ import torch.nn.functional as F
 from ... import edits, transforms
 from ...core import arch
 from ...core.sites import TORCH_ONLY_MODULES, ModelSpec
-from ...wire import WireProgram, keep_latest, ranges_index, validate
+from ...packing import raw
+from ...wire import TOKENS, Positions, WireProgram, validate
 from .forward import (DevicePlan, DeviceTransform, ForwardCtx, LoadedOp, LoadedRead, ReadGroup,
-                      RequestState, Site, SiteWork, apply_plain, apply_stream, build_plan,
-                      plan_request)
+                      RequestState, Site, SiteWork, Steady, apply_plain, apply_stream,
+                      build_plan, places, plan_request)
 from .forward import cols as _cols
-from .graph import ResidentSites
+from .graph import EditGraph, EditGraphs
 from .hooks import Binding, Passable, install, stream_join
-from .store import Store, bundle_of, to_inline
+from .store import AHEAD, Rows, Store, bundle_of
 
 log = logging.getLogger("witt.serving")
 
-#: Results up to this size travel inline in the engine's response; larger ones
-#: go through one store file per finishing step.
-INLINE_LIMIT_BYTES = 1 << 16
-
+#: A transform runs once at least this many rows wait for it, or at the forward's end.
+TOGETHER = 256
 #: Where a final norm lives when the architecture table does not say (lens reads).
 FINAL_NORMS = (arch.Anchor("/model.norm"), arch.Anchor("/transformer.ln_f"),
                arch.Anchor("/model.final_layernorm"))
@@ -124,11 +131,12 @@ class Runtime:
         self.shards: Dict[str, Tuple[int, int]] = {}      # module -> (column offset, width) here
         self._bundles: Dict[str, Dict[str, Tuple[WireProgram, Dict[int, torch.Tensor]]]] = {}
         self._steps = 0
-        self.graph = ResidentSites()
-        self._plan: Optional[DevicePlan] = None
+        self.graphs = EditGraphs()
+        self._steady: Optional[Steady] = None
         self.plan_builds = 0
         self.plan_hits = 0
-        self.live = LiveStream()
+        self.sender = Sender()
+        self._kept = 0                              # bytes read since the sender last took them
 
     # -- engine-specific -------------------------------------------------------
     def parallel(self) -> Tuple[int, int, Optional[str]]:
@@ -139,6 +147,23 @@ class Runtime:
     def gather(self, x: torch.Tensor) -> torch.Tensor:
         """All-gather column shards across the tensor-parallel group."""
         raise NotImplementedError
+
+    def agreed(self, ok: bool) -> bool:
+        """Whether every GPU of the tensor-parallel group says ``ok``."""
+        return ok
+
+    def graph_sizes(self) -> Sequence[int]:
+        """The batch sizes the engine records decode graphs for, ascending; ():
+        it decodes without them."""
+        return ()
+
+    def record_graph(self, graph: EditGraph) -> None:
+        """Have the engine record a decode graph for ``graph.size`` requests,
+        its forward run in ``graph.context()`` (``graph.begin_run`` first)."""
+        raise NotImplementedError
+
+    def drop_graph(self, graph: EditGraph) -> None:
+        """Free what the engine holds for ``graph``, recorded whole or in part."""
 
     def find_layers(self, model, hf_config) -> Tuple[Optional[Sequence[torch.nn.Module]], arch.Layout]:
         """The decoder layers and where each site lives in them: by the model's
@@ -278,21 +303,23 @@ class Runtime:
                 self._state(rid).fail(msg)
 
     def _upload(self, programs: Dict[str, WireProgram]) -> Dict[str, Tuple[WireProgram, Dict[int, torch.Tensor]]]:
-        """Move every tensor of a bundle to the device in one copy per kind: edit
-        values in the model dtype, bases and transform arguments in fp32, indices
-        as int64. Returns, per request, its program and id(tensor) -> device view."""
+        """Move every tensor of a bundle to the device in one copy per kind: what
+        is written or added in the model dtype, factors, bases and transform
+        arguments in fp32, indices as int64. Returns, per request, its program
+        and id(tensor) -> device view."""
         groups: Dict[Tuple[torch.dtype, torch.dtype], List[torch.Tensor]] = {}
         seen: Set[int] = set()
-        # Index arguments (token ids for logprob / gather) are rebuilt per request:
-        # equal ones become one device tensor, so their reads share one group.
+        # Index arguments (token ids for logprob / gather) and the matrices of
+        # edits are often made anew for each request: equal ones become one
+        # device tensor, so that those reads, or edits, share one group.
         by_content: Dict[bytes, torch.Tensor] = {}
         alias: Dict[int, int] = {}
 
-        def add(t: torch.Tensor, final: torch.dtype) -> None:
+        def add(t: torch.Tensor, final: torch.dtype, share: bool = False) -> None:
             if id(t) in seen:                         # shared by several requests: once
                 return
             seen.add(id(t))
-            if not t.is_floating_point():
+            if share or not t.is_floating_point():
                 k = _content_key(t)
                 if k in by_content:
                     alias[id(t)] = id(by_content[k])
@@ -304,7 +331,8 @@ class Runtime:
         for program in programs.values():
             for op in program.ops:
                 if op.value is not None:
-                    add(op.value, self.dtype if op.kind in edits.ROW_VALUED else torch.float32)
+                    add(op.value, self.dtype if op.kind in ("set", "put", "add") else torch.float32,
+                        share=op.kind in edits.DEPENDENT)
             for r in program.reads:
                 for a in ([] if r.transform is None else r.transform.tensors()):
                     if a is not None:
@@ -354,9 +382,10 @@ class Runtime:
                                      "tensor parallelism (the site is sharded across GPUs)")
                 off, w = self.shards[op.module]
                 c0, c1 = op.cols or (0, self.spec.feature_dim(op.module))
-                a, b_ = max(c0, off), min(c1, off + w)
-                if a >= b_:
-                    continue                          # no part of this edit lives on this rank
+                # An edit with no part here stays in the plan, as one of no column:
+                # every GPU then has the same steps with work, and the same graphs.
+                a = min(max(c0, off), off + w)
+                b_ = max(a, min(c1, off + w))
                 cols = (a - off, b_ - off)
                 if value is not None:
                     value = value[..., a - c0:b_ - c0]
@@ -377,12 +406,7 @@ class Runtime:
                     None if a is None else on_device[id(a)] for a in r.transform.tensors()))
             if r.grad:
                 raise ValueError("gradient reads need the torch backend")
-            s.reads.setdefault((r.layer, r.module), []).append(
-                LoadedRead(r.name, r.positions, r.cols, dt))
-            if r.live:
-                s.live.add(r.name)
-            s.read_names.append(r.name)
-            s.chunks[r.name] = []
+            s.reads.append(LoadedRead(r.name, r.layer, r.module, r.positions, r.cols, dt, live=r.live))
 
     def _load_feedback(self, s: RequestState, op) -> None:
         """embed[p] = source[p − 1] while generating: a device buffer the source
@@ -391,83 +415,95 @@ class Runtime:
         if tuple(op.source) not in self.available:
             raise ValueError(f"feedback source {op.source[1]}[{op.source[0]}] cannot be reached")
         buf = torch.zeros(self.spec.hidden_size, dtype=self.dtype, device=self.device)
-        name = f"__feedback__{len(s.sinks)}"
-        s.sinks[name] = buf
+        s.sinks.append(buf)
         s.ops.setdefault((0, "embed"), []).insert(0, LoadedOp("set", op.positions, buf, 1.0, None))
-        s.reads.setdefault(tuple(op.source), []).append(
-            LoadedRead(name, op.positions.shift(-1), None, sink=buf))
+        layer, module = op.source
+        s.reads.append(LoadedRead("", layer, module, op.positions.shift(-1), sink=buf))
 
     # -- forward ---------------------------------------------------------------
     def begin_forward(self, rids: Sequence[Optional[str]],
-                      layout: Sequence[Tuple[int, int, int]],
-                      input_ids: Optional[torch.Tensor] = None) -> Optional[ForwardCtx]:
+                      layout: Sequence[Tuple[int, int, int]]) -> Optional[ForwardCtx]:
         """Plan one forward: ``rids[i]`` is the witt id of batch slot i (None for
         an ordinary request), ``layout[i]`` its (first row, first absolute
-        position, row count), ``input_ids`` the forward's token rows on the
-        device (live reads report them). Returns None when no request has work
-        in it."""
+        position, row count). Returns None when there is nothing to do in it:
+        the engine then runs it untouched."""
+        steady = self._steady
+        if steady is not None and steady.goes_on(rids, layout):
+            self.plan_hits += steady.plan is not None
+            return self._context(layout, steady.slots, steady.plan, steady.stop_after, steady=steady)
+        self._steady = None
         op_specs: Dict[Tuple, List[Tuple]] = {}
         read_specs: Dict[Tuple, List[Tuple]] = {}
-        states: List[RequestState] = []
-        spans: List[Tuple[RequestState, int, int, int]] = []     # live: (state, row0, pos0, n)
-        depths: List[Optional[int]] = []                 # the last layer each needs; None: all
+        slots: List[Optional[RequestState]] = []         # None: ordinary, or run as an ordinary one
         for rid, (row0, pos0, n) in zip(rids, layout):
             s = None if rid is None else self._state(rid)
-            if s is None or s.error is not None:         # ordinary, or run as an ordinary one
-                depths.append(None)
-                continue
-            depths.append(s.last_layer)
-            try:
-                plan_request(s, row0, pos0, n, op_specs, read_specs)
-            except Exception as e:  # noqa: BLE001
-                s.fail(f"planning failed: {e}\n{traceback.format_exc()}")
-                continue
-            s.forwards += 1
-            states.append(s)
-            if s.live and n:
-                spans.append((s, row0, pos0, n))
+            if s is not None and s.error is None:
+                try:
+                    plan_request(s, row0, pos0, n, op_specs, read_specs)
+                except Exception as e:  # noqa: BLE001
+                    s.fail(f"planning failed: {e}\n{traceback.format_exc()}")
+            slots.append(s if s is not None and s.error is None else None)
+        states = [s for s in slots if s is not None]
         if not states:
             return None
         try:
-            tokens = None
-            if spans and input_ids is None:
-                for s, *_ in spans:
-                    s.fail(f"live reads report each position's token, and this {self.engine} "
-                           "adapter gives no input ids")
-            elif spans:
-                # Copied now, asynchronously, on the forward's stream (the engine may refill its
-                # input buffer later); end_forward's event covers it. No host-to-device index,
-                # which would synchronize the stream: rows are picked on the host.
-                top = max(r0 + n for _, r0, _, n in spans)
-                cuda = input_ids.device.type == "cuda"
-                host = torch.empty(top, dtype=input_ids.dtype, pin_memory=cuda)
-                host.copy_(input_ids[:top], non_blocking=cuda)
-                tokens = (host, [(s, r0, p0, n) for s, r0, p0, n in spans])
-            # The device half (index and value tensors) depends only on which rows
-            # each op touches and with which value rows — not on absolute positions.
-            # In steady-state decode it is identical step after step: reuse it.
-            signature = (
-                tuple((k, tuple((lo, hi, id(v), v0, id(st)) for lo, hi, v, v0, st in items))
-                      for k, items in op_specs.items()),
-                tuple((k, tuple((id(st), name, tuple(rows)) for st, name, rows, _ in items))
-                      for k, items in read_specs.items()),
-            )
-            plan = self._plan
-            if plan is None or plan.signature != signature:
-                plan = self._plan = build_plan(signature, op_specs, read_specs, self.device)
+            stop = self._stop_after([None if s is None else s.last_layer for s in slots])
+            plan, positions = None, {}
+            if op_specs or read_specs or stop is not None:
+                plan = build_plan(op_specs, read_specs, self.device)
                 self.plan_builds += 1
-            else:
-                self.plan_hits += 1
-            positions = {id(plan.read_groups[k]): [pos for _, _, _, pos in items]
-                         for k, items in read_specs.items()}
-            stop = self._stop_after(depths)
-            for s in states:
-                s.short_forwards += stop is not None
-            return ForwardCtx(sites=plan.sites, states=states, stop_after=stop,
-                              rows=sum(n for _, _, n in layout), positions=positions, tokens=tokens)
+                positions = {id(rd): pos for items in read_specs.values() for _, rd, _, pos in items}
+            self._steady = Steady.of(rids, layout, slots, plan, stop)
         except Exception as e:  # noqa: BLE001 — never raise into the engine; never skip silently
             for s in states:
                 s.fail(f"planning this forward failed: {e}\n{traceback.format_exc()}")
+            return None
+        return self._context(layout, slots, plan, stop, positions, self._steady)
+
+    @staticmethod
+    def _context(layout: Sequence[Tuple[int, int, int]], slots: Sequence[Optional[RequestState]],
+                 plan: Optional[DevicePlan], stop: Optional[int], positions: Optional[Dict] = None,
+                 steady: Optional[Steady] = None) -> Optional[ForwardCtx]:
+        states = [s for s in slots if s is not None]
+        for s in states:
+            s.forwards += 1
+            s.short_forwards += stop is not None
+        if plan is None:
+            return None
+        return ForwardCtx(sites=plan.sites, states=states, stop_after=stop, plan=plan, steady=steady,
+                          rows=sum(n for _, _, n in layout), layout=layout, positions=positions or {},
+                          live=[(s, *at) for s, at in zip(slots, layout) if s is not None and s.live and at[2]])
+
+    def take_tokens(self, ctx: ForwardCtx, input_ids: Optional[torch.Tensor]) -> None:
+        """``input_ids``: the forward's token rows on the device, which live reads
+        report. Copied now, asynchronously, on the forward's stream (the engine may
+        refill its input buffer later); end_forward's event covers it. No
+        host-to-device index, which would synchronize the stream: rows are picked
+        on the host."""
+        if not ctx.live:
+            return
+        if input_ids is None:
+            for s, *_ in ctx.live:
+                s.fail(f"live reads report each position's token, and this {self.engine} "
+                       "adapter gives no input ids")
+            return
+        top = max(r0 + n for _, r0, _, n in ctx.live)
+        cuda = input_ids.device.type == "cuda"
+        ctx.tokens = torch.empty(top, dtype=input_ids.dtype, pin_memory=cuda)
+        ctx.tokens.copy_(input_ids[:top], non_blocking=cuda)
+
+    def graph_for(self, ctx: ForwardCtx, n: int) -> Optional[EditGraph]:
+        """The graph that replays this decode step of ``n`` requests, its buffers
+        filled; None: the step runs eagerly."""
+        try:
+            graph = self.graphs.serve(self, ctx, n)
+            if graph is not None:
+                graph.fill(ctx)
+            return graph
+        except Exception as e:  # noqa: BLE001 — never raise into the engine
+            ctx.graph = None
+            for s in ctx.states:
+                s.fail(f"preparing a decode graph failed: {e}\n{traceback.format_exc()}")
             return None
 
     def _stop_after(self, depths: Sequence[Optional[int]]) -> Optional[int]:
@@ -481,9 +517,13 @@ class Runtime:
         return last if last < self.spec.n_layers - 1 else None
 
     def end_forward(self, ctx: ForwardCtx) -> None:
-        """Fail the requests whose planned work did not run, then move this
-        forward's captures to pinned host memory: one copy per (dtype, width),
-        asynchronous on the forward stream, one event."""
+        """Take the reads a graph kept, fail the requests whose planned work did
+        not run, then move this forward's captures to pinned host memory: one copy
+        per (dtype, width), asynchronous on the forward stream, one event."""
+        if ctx.graph is not None:
+            ctx.graph.finish(ctx, self)
+        for key in list(ctx.waiting):
+            self._transform(ctx, key)
         for site, work in ctx.sites.items():
             edits_missed, reads_missed = ((site, part) not in ctx.done for part in ("edit", "read"))
             if edits_missed or reads_missed:
@@ -495,64 +535,60 @@ class Runtime:
         if not ctx.stash:
             return
         try:
-            by_shape: Dict[Tuple, List[Tuple[torch.Tensor, ReadGroup]]] = {}
-            for dev, rg in ctx.stash:
-                by_shape.setdefault((dev.dtype, dev.shape[1]), []).append((dev, rg))
-            placed, cuda = [], torch.device(self.device).type == "cuda"
+            by_shape: Dict[Tuple, List[Tuple[torch.Tensor, List[Tuple[ReadGroup, int]]]]] = {}
+            for dev, of in ctx.stash:
+                by_shape.setdefault((dev.dtype, dev.shape[1]), []).append((dev, of))
+            hosts, cuda = [], torch.device(self.device).type == "cuda"
             for (dtype, width), items in by_shape.items():
                 dev = items[0][0] if len(items) == 1 else torch.cat([d for d, _ in items])
-                host = torch.empty(dev.shape, dtype=dtype, pin_memory=cuda)
-                host.copy_(dev, non_blocking=cuda)
-                offset = 0
-                for _, rg in items:
-                    for slot, pos in zip(rg.slots, ctx.positions[id(rg)]):
-                        placed.append((slot, pos, host[offset:offset + slot.count]))
-                        offset += slot.count
-            live = self._live_rows(ctx, placed)
+                hosts.append(torch.empty(dev.shape, dtype=dtype, pin_memory=cuda))
+                hosts[-1].copy_(dev, non_blocking=cuda)
             event = torch.cuda.Event() if cuda else _Copied()
             event.record()
-            for slot, pos, view in placed:
-                slot.state.chunks[slot.name].append((pos, view, event))
-            if live:
-                self.live.put(self.store, event, live)
+            parts = [[at for _, of in items for at in of] for items in by_shape.values()]
+            if ctx.steady is not None and not ctx.live:
+                ctx.steady.keep(parts, hosts, [pos for _, pos, _ in ctx.layout], event)
+            else:
+                positions, live = ctx.positions or ctx.steady.positions(ctx.layout), []
+                for (s, rd, _), i, firsts in places(parts):
+                    chunk = (positions[id(rd)], hosts[i:i + 1], firsts, [event])
+                    if rd.live:
+                        live.append((s.rid, _key(rd), *chunk))
+                    else:
+                        rd.chunks.append(chunk)
+                if live:
+                    mine = {rid for rid, *_ in live}   # tokens: on the host once the event completes
+                    live += [(s.rid, (TOKENS, False), [(p0, p0 + n)], [ctx.tokens], [r0], [event])
+                             for s, r0, p0, n in ctx.live if s.rid in mine and ctx.tokens is not None]
+                    self.sender.put(self.store, live)
+            self._kept += sum(h.nbytes for h in hosts)
+            if self._kept >= AHEAD:
+                self._kept = 0
+                self.sender.put(self.store, [(s.rid, _key(rd), *chunk) for s in self.states.values()
+                                             for rd in s.reads for chunk in rd.take()])
         except Exception as e:  # noqa: BLE001
             for st in ctx.states:
                 st.fail(f"capture transfer failed: {e}")
 
-    @staticmethod
-    def _live_rows(ctx: ForwardCtx, placed) -> Optional[Tuple]:
-        """This forward's live rows: [(rid, name, position ranges, host view)],
-        and its token buffer with [(rid, first row, first position, rows)] of
-        the requests that have some."""
-        rows = [(slot.state.rid, slot.name, pos, view) for slot, pos, view in placed
-                if slot.name in slot.state.live and slot.state.error is None]
-        if not rows:
-            return None
-        if ctx.tokens is None:
-            return rows, None, []
-        host, spans = ctx.tokens                       # on the host once the event completes
-        mine = {rid for rid, *_ in rows}
-        return rows, host, [(st.rid, r0, p0, n) for st, r0, p0, n in spans if st.rid in mine]
-
     # -- site execution (called from the hooks) ----------------------------------
-    # Under a graph capture (``ctx.capture``) a resident site's work is fixed
-    # (graph.py): add its static delta, copy the result into its capture buffer.
+    # While the engine records a graph (``ctx.recording``), the graph's own work
+    # runs instead: its arithmetic on static buffers, for the replays to fill.
 
     def plain_site(self, ctx: ForwardCtx, site: Site, x: torch.Tensor) -> None:
         """Edits then reads on a tensor that *is* the site's value."""
-        if ctx.capture:
-            self.graph.record_plain(site, x)
+        if ctx.recording is not None:
+            ctx.recording.plain(site, x)
             return
         work = self._enter(ctx, site, x, "edit", "read")
         if work is None:
             return
         self._guard(work, lambda g: apply_plain(x, g))
-        self.read(ctx, work, x, site[1])
+        self.read(ctx, site, work, x)
 
     def stream_pre(self, ctx: ForwardCtx, site: Site, c: torch.Tensor, r: torch.Tensor) -> None:
         """Edits on a residual-stream site held as contribution c + residual r."""
-        if ctx.capture:
-            self.graph.record_stream_pre(site, c)
+        if ctx.recording is not None:
+            ctx.recording.stream_pre(site, c, r)
             return
         work = self._enter(ctx, site, c, "edit")
         if work is not None:
@@ -560,12 +596,12 @@ class Runtime:
 
     def stream_post(self, ctx: ForwardCtx, site: Site, written: torch.Tensor) -> None:
         """Reads of a residual-stream site from the residual the engine just wrote."""
-        if ctx.capture:
-            self.graph.record_stream_post(site, written)
+        if ctx.recording is not None:
+            ctx.recording.stream_post(site, written)
             return
         work = self._enter(ctx, site, written, "read")
         if work is not None:
-            self.read(ctx, work, written)
+            self.read(ctx, site, work, written)
 
     @staticmethod
     def _enter(ctx: ForwardCtx, site: Site, x: torch.Tensor, *parts: str) -> Optional[SiteWork]:
@@ -591,52 +627,57 @@ class Runtime:
                 for st in g.members:
                     st.fail(f"edit failed ({g.kind}): {e}")
 
-    def read(self, ctx: ForwardCtx, work: SiteWork, x: torch.Tensor,
-             module: Optional[str] = None) -> None:
+    def read(self, ctx: ForwardCtx, site: Site, work: SiteWork, x: torch.Tensor, stays: bool = False) -> None:
+        """``stays``: ``ReadGroup.of``."""
+        layer, module = site
         if module in self.shards:
             # Every rank must take part in the gather, whatever its requests' state.
             for rg in work.read_groups:
-                full = self.gather(x.index_select(0, rg.rows))
-                ctx.stash.append((self._reduce(rg, _cols(full, rg.cols)), rg))
+                self._take(ctx, rg, layer, _cols(self.gather(x.index_select(0, rg.rows)), rg.cols))
             return
         for rg in work.read_groups:
             if all(slot.state.error is not None for slot in rg.slots):
                 continue
             try:
-                rows = _cols(x, rg.cols).index_select(0, rg.rows)
+                rows = rg.of(_cols(x, rg.cols), stays)
                 if rg.sink is not None:               # a fed-back state: stays on the device
                     rg.sink.copy_(rows[-1])
                     continue
-                ctx.stash.append((self._reduce(rg, rows), rg))
+                self._take(ctx, rg, layer, rows)
             except Exception as e:  # noqa: BLE001
-                for slot in rg.slots:
-                    slot.state.fail(f"capture failed: {e}")
+                rg.fail(f"capture failed: {e}")
 
     def logits_site(self, ctx: ForwardCtx, normed: torch.Tensor) -> None:
         """Logits reads, from the final norm's output: only the read rows go
         through the LM head (and the model's final soft-capping)."""
         site = (self.spec.n_layers - 1, "logits")
-        work = self._enter(ctx, site, normed, "edit", "read")
-        if work is None:
+        if ctx.recording is not None:
+            ctx.recording.plain(site, normed)
             return
+        work = self._enter(ctx, site, normed, "edit", "read")
+        if work is not None:
+            self.read_logits(ctx, site, work, normed)
+
+    def read_logits(self, ctx: ForwardCtx, site: Site, work: SiteWork, normed: torch.Tensor,
+                    stays: bool = False) -> None:
         for rg in work.read_groups:
             if self.tp_size > 1:          # vocabulary-parallel head: gather on every rank
                 z = self._unembed(normed.index_select(0, rg.rows))
-                ctx.stash.append((self._reduce(rg, _cols(z, rg.cols)), rg))
+                ctx.stash.append((self._reduce(rg.transform, _cols(z, rg.cols)), [(rg, site[0])]))
                 continue
             if all(slot.state.error is not None for slot in rg.slots):
                 continue
             try:
-                rows = normed.index_select(0, rg.rows)
+                rows = rg.of(normed, stays)
                 dt = rg.transform
                 ids = None if dt is None else transforms.head_rows(dt.t, dt.args, rg.cols)
                 if ids is not None:                # only the gathered tokens' logits
-                    ctx.stash.append((self._unembed(rows, ids), rg))
+                    out = self._unembed(rows, ids)
                 else:
-                    ctx.stash.append((self._reduce(rg, _cols(self._unembed(rows), rg.cols)), rg))
+                    out = self._reduce(dt, _cols(self._unembed(rows), rg.cols))
+                ctx.stash.append((out, [(rg, site[0])]))
             except Exception as e:  # noqa: BLE001
-                for slot in rg.slots:
-                    slot.state.fail(f"logits capture failed: {e}")
+                rg.fail(f"logits capture failed: {e}")
 
     def _unembed(self, normed: torch.Tensor, ids: Optional[torch.Tensor] = None) -> torch.Tensor:
         """LM head (vocabulary-parallel under TP: every rank takes part) and the
@@ -661,79 +702,92 @@ class Runtime:
         normed = self.final_norm.forward(transforms.translate(rows, translator))
         return self._unembed(normed[0] if isinstance(normed, tuple) else normed, ids)
 
-    def _reduce(self, rg: ReadGroup, rows: torch.Tensor) -> torch.Tensor:
-        dt = rg.transform
+    def _reduce(self, dt: Optional[DeviceTransform], rows: torch.Tensor) -> torch.Tensor:
         return rows if dt is None else transforms.apply(dt.t, rows, args=dt.args, lens=self._lens)
+
+    def _take(self, ctx: ForwardCtx, rg: ReadGroup, layer: int, rows: torch.Tensor) -> None:
+        """A group's rows at a layer. Without a transform that is what was read;
+        else they wait for the rows of the layers after it, until there are
+        enough to fill the device: a transform takes each row by itself, and a
+        few rows cost it as much as many."""
+        if rg.transform is None:
+            ctx.stash.append((rows, [(rg, layer)]))
+            return
+        key = (rg.transform, rows.shape[1])
+        waiting = ctx.waiting.setdefault(key, [])
+        waiting.append((rows, rg, layer))
+        if sum(len(r) for r, _, _ in waiting) >= TOGETHER:
+            self._transform(ctx, key)
+
+    def _transform(self, ctx: ForwardCtx, key: Tuple[DeviceTransform, int]) -> None:
+        """Run a transform on the rows that wait for it."""
+        waiting = ctx.waiting.pop(key)
+        try:
+            rows = waiting[0][0] if len(waiting) == 1 else torch.cat([r for r, _, _ in waiting])
+            ctx.stash.append((self._reduce(key[0], rows), [(rg, layer) for _, rg, layer in waiting]))
+        except Exception as e:  # noqa: BLE001
+            for _, rg, _ in waiting:
+                rg.fail(f"capture failed: {e}")
 
     # -- finish ------------------------------------------------------------------
     def has(self, rid: Optional[str]) -> bool:
         return rid in self.states
 
     def finish_many(self, done: Sequence[Tuple[str, int]]) -> List[Dict[str, Any]]:
-        """Assemble finished requests' captures and drop their states. ``done``:
-        (witt id, computed positions: [0, limit) were computed). Small results
-        travel inline; the rest of this step's results share one store file."""
-        manifests, large = [], {}
-        self.live.drain()                          # their live rows reach the client first
-        if self.tp_rank != 0:                      # rank 0 returns the captures
-            return [{"rid": rid, "error": getattr(self.states.pop(rid, None), "error", None)}
-                    for rid, _ in done]
+        """Hand over what finished requests read, and drop their states. ``done``:
+        (witt id, computed positions: [0, limit) were computed). A manifest for
+        each says how it ran and in which of the store's files its rows are, one
+        for all of this step."""
+        if not done:
+            return []                              # SGLang asks after every step
+        self.sender.drain()                        # what it has is with the client first
+        self._steady = None                        # its tape ends here
+        if self.tp_rank == 0:                      # which returns the captures
+            manifests = self._manifests(done)
+        else:
+            manifests = [{"rid": rid, "error": getattr(self.states.pop(rid, None), "error", None)} for rid, _ in done]
+        if not self.states:                        # hold no values of requests that are gone
+            self.graphs.forget()
+            self._kept = 0
+        return manifests
+
+    def _manifests(self, done: Sequence[Tuple[str, int]]) -> List[Dict[str, Any]]:
+        # this engine process's counts since it started, shared by every request
+        totals = {"plan_builds": self.plan_builds, "plan_hits": self.plan_hits,
+                  "graphs_recorded": self.graphs.recorded, "graphs_recorded_s": round(self.graphs.seconds, 3)}
+        manifests, rows, events = [], Rows(), {}
         for rid, limit in done:
             s = self.states.pop(rid, None)
             if s is None:
                 manifests.append({"rid": rid, "error": f"{self.engine} never ran this request "
                                                        "through an instrumented forward"})
                 continue
-            t0 = time.perf_counter()
-            if rid in self.live.errors:
-                s.fail(self.live.errors.pop(rid))
-            manifest: Dict[str, Any] = {"rid": s.rid, "error": s.error, "forwards": s.forwards,
-                                        "short_forwards": s.short_forwards,
-                                        "eager_forwards": s.eager_forwards,
-                                        "graph_forwards": s.graph_forwards,
-                                        # this engine process's counts since it started
-                                        # (shared by every request), not this request's
-                                        "runtime_totals": {"plan_builds": self.plan_builds,
-                                                           "plan_hits": self.plan_hits,
-                                                           "graph_bypasses": self.graph.bypasses}}
-            manifests.append(manifest)
-            if s.error is not None:
-                continue
-            try:
-                reads, nbytes = {}, 0
-                for name in s.read_names:
-                    pos, data = _assemble(s.chunks[name], limit)
-                    reads[name] = (pos, data)
-                    nbytes += data.numel() * data.element_size()
-                manifest["bytes"] = nbytes
-                if nbytes <= INLINE_LIMIT_BYTES or self.store is None:
-                    manifest["reads"] = {k: (to_inline(p), to_inline(d)) for k, (p, d) in reads.items()}
-                else:
-                    large[s.rid] = reads
-            except Exception as e:  # noqa: BLE001
-                manifest["error"] = f"assembling captures failed: {e}"
-            manifest["finish_ms"] = (time.perf_counter() - t0) * 1e3
-        if large:
+            if rid in self.sender.errors:
+                s.fail(self.sender.errors.pop(rid))
+            manifests.append({"rid": rid, "error": s.error, "computed": limit, "forwards": s.forwards,
+                              "short_forwards": s.short_forwards, "eager_forwards": s.eager_forwards,
+                              "graph_forwards": s.graph_forwards, "runtime_totals": totals})
+            if s.error is None and s.reads:
+                try:
+                    events.update(_collect(s, limit, rows))
+                except Exception as e:  # noqa: BLE001
+                    rows.index.pop(rid, None)
+                    manifests[-1]["error"] = f"collecting captures failed: {e}"
+        if rows.index:
             self._steps += 1
             try:
-                path = self.store.put_results(f"step{os.getpid()}-{self._steps}", large)
-                for m in manifests:
-                    if m["rid"] in large:
-                        m["path"] = path
+                for event in events.values():
+                    event.synchronize()            # the copies to the host are done
+                result = {"path": self.store.put_results(f"step{os.getpid()}-{self._steps}", rows)}
             except Exception as e:  # noqa: BLE001
-                for m in manifests:
-                    if m["rid"] in large:
-                        m["error"] = f"writing results failed: {e}"
+                result = {"error": f"writing results failed: {e}"}
+            for m in manifests:
+                if m["rid"] in rows.index:
+                    m.update(result)
         return manifests
 
-    def prepare_graph(self, runner, max_bs: int) -> None:
-        """Before the engine captures its decode graphs (graph.py)."""
-        self.attach(runner)
-        self.graph = ResidentSites()
-        if not self.unsupported:
-            self.graph.prepare(self.spec.n_layers, self.spec.hidden_size, max_bs, self.dtype, self.device)
-
     def drop(self, rid: str) -> None:
+        self._steady = None
         self.states.pop(rid, None)
 
 
@@ -741,42 +795,34 @@ class Runtime:
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _assemble(chunks, limit: int):
-    """Concatenate captures in position order; for a recomputed position keep the
-    most recent capture (retraction or preemption can recompute a prefix).
-    Positions at or past ``limit`` (computed beyond the run) are dropped.
-
-    chunks: (position ranges, host rows, event) per forward, in forward order;
-    the event says when a chunk's device-to-host copy is complete. Returns
-    (positions, rows) that own their memory: a trimmed view must be cloned,
-    because pickling a view (to send it to the client) ships its whole storage,
-    and a single chunk is a view of the forward's shared pinned buffer.
-    """
-    kept = [(r, d, ev) for r, d, ev in chunks if r and r[0][0] < limit]
-    for ev in {id(ev): ev for _, _, ev in kept}.values():
-        ev.synchronize()
-    if not kept:
-        return torch.empty(0, dtype=torch.int64), torch.empty(0)
-    ranges = [r for rs, _, _ in kept for r in rs]
-    pos = ranges_index(ranges)
-    data = kept[0][1].clone() if len(kept) == 1 else torch.cat([d for _, d, _ in kept])
-    if all(a[1] <= b[0] for a, b in zip(ranges, ranges[1:])):
-        # The normal case: prefill chunks, then decode steps, in position order.
-        # (A trimmed view must be cloned: pickling a view ships its whole storage.)
-        k = int(torch.searchsorted(pos, torch.tensor(limit)))
-        if k == pos.numel():
-            return pos, data
-        return pos[:k].clone(), data[:k].clone()
-    pos, data = keep_latest(pos, data)
-    keep = pos < limit
-    return pos[keep], data[keep]
+def _key(rd: LoadedRead) -> Tuple[str, bool]:
+    """What a read is in ``Rows``: its name, and whether it is of several layers."""
+    return rd.name, not isinstance(rd.layer, int)
 
 
-class LiveStream:
-    """Live rows on their way to the client, written to the store by a
-    background thread once each forward's copy to the host is done (its event),
-    so the engine's thread never waits for it. The forwards queued by then go
-    into one file (fewer writes when steps are fast); files are written in
+def _collect(s: RequestState, limit: int, rows: Rows) -> Dict[int, Any]:
+    """Put into ``rows`` what a request's reads still hold, without the positions
+    at or past ``limit`` (computed beyond the run). Returns the events of the
+    forwards they are from, by id."""
+    events, mine = {}, rows.index.setdefault(s.rid, {})
+    for rd in s.reads:
+        if rd.sink is not None:
+            continue
+        mine[_key(rd)] = []                        # also of a read that holds nothing
+        for ranges, block, firsts, copied in rd.take():
+            if ranges[-1][1] > limit:
+                ranges = [(a, min(b, limit)) for a, b in ranges if a < limit]       # ascending: the first rows
+            if ranges:
+                rows.add(s.rid, _key(rd), ranges, block, firsts)
+                events.update((id(event), event) for event in copied)
+    return events
+
+
+class Sender:
+    """Rows on their way to the client while the engine runs, written to the
+    store by a background thread once their copies to the host are done (their
+    events), so the engine's thread never waits for it. What is queued by then
+    goes into one file (fewer writes when steps are fast); files are written in
     forward order."""
 
     def __init__(self) -> None:
@@ -785,15 +831,16 @@ class LiveStream:
         self._thread: Optional[threading.Thread] = None
         self._seq = 0
 
-    def put(self, store: Store, event, rows: Tuple) -> None:
+    def put(self, store: Store, chunks: List[Tuple]) -> None:
+        """``chunks``: what ``Rows.add`` takes, and the events."""
         if self._thread is None:
-            self._thread = threading.Thread(target=self._run, name="witt-live", daemon=True)
+            self._thread = threading.Thread(target=self._run, name="witt-sender", daemon=True)
             self._thread.start()
         self._seq += 1
-        self._queue.put((store, f"{os.getpid()}-{self._seq:012d}", event, rows))
+        self._queue.put((store, f"{os.getpid()}-{self._seq:012d}", chunks))
 
     def drain(self) -> None:
-        """Wait until every queued forward's rows are written."""
+        """Wait until everything queued is written."""
         if self._thread is not None:
             self._queue.join()
 
@@ -805,39 +852,21 @@ class LiveStream:
                     items.append(self._queue.get_nowait())
                 except queue.Empty:
                     break
+            chunks = [chunk for _, _, of_item in items for chunk in of_item]
             try:
-                header, tensors = self._pack(items)
-                items[-1][0].put_events(items[-1][1], header, tensors)
+                for event in {id(e): e for *_, events in chunks for e in events}.values():
+                    event.synchronize()
+                rows = Rows()
+                for *where, _ in chunks:
+                    rows.add(*where)
+                items[-1][0].put_events(items[-1][1], rows)
             except Exception as e:  # noqa: BLE001
-                for _, _, _, (rows, _, _) in items:
-                    for rid, *_ in rows:
-                        self.errors.setdefault(rid, f"live rows could not be delivered: {e}")
+                for rid, *_ in chunks:
+                    self.errors.setdefault(rid, f"rows could not be delivered: {e}")
             finally:
-                for _ in items:
+                n, items, chunks, rows = len(items), None, None, None       # the host memory is free again
+                for _ in range(n):
                     self._queue.task_done()
-
-    @staticmethod
-    def _pack(items):
-        """The queued forwards' rows as one tensor per (dtype, width) and one of
-        tokens, and a header saying whose rows are where: Python per request
-        here is a list entry, not a tensor."""
-        groups: Dict[Tuple, List] = {}                 # (dtype, width) -> [index, views, rows]
-        entries, tok_parts, tok_entries, tok_at = [], [], [], 0
-        for _, _, event, (rows, host, spans) in items:
-            event.synchronize()
-            for rid, name, pos, view in rows:
-                g = groups.setdefault((view.dtype, view.shape[-1]), [len(groups), [], 0])
-                entries.append([rid, name, g[0], g[2], view.shape[0], pos])
-                g[1].append(view)
-                g[2] += view.shape[0]
-            for rid, r0, p0, n in spans:
-                tok_entries.append([rid, tok_at, p0, n])
-                tok_parts.append(host[r0:r0 + n])
-                tok_at += n
-        tensors = [torch.cat(views) if len(views) > 1 else views[0]
-                   for _, views, _ in sorted(groups.values(), key=lambda g: g[0])]
-        tokens = torch.cat(tok_parts).long() if tok_parts else torch.empty(0, dtype=torch.long)
-        return {"entries": entries, "tokens": tok_entries}, tensors + [tokens]
 
 
 class _Copied:
@@ -851,4 +880,4 @@ class _Copied:
 
 
 def _content_key(t: torch.Tensor) -> bytes:
-    return str(tuple(t.shape)).encode() + t.detach().cpu().contiguous().numpy().tobytes()
+    return f"{t.dtype}{tuple(t.shape)}".encode() + bytes(raw(t.cpu()))

@@ -20,10 +20,12 @@ exactly those (``State.fetch``): a read fills only what it refers to, and of
 that only what is not kept. It computes the tokens up to the last one of them
 and the layers up to the deepest, and no further (``State.tokens_needed``,
 ``deepest_layer``). A state none of whose entries is blank does not run, and
-then what its edits' values read is not asked for either (``_settle``). An edit blanks only the entries it can change (the rectangular rule), and a
-clone starts with what its parent has kept: both come from the index of an
-entry. That index is worked out by the sheet
-(``sheet.Filing``); the store is given it and knows nothing else.
+then what its edits' values read is not asked for either (``_settle``). An edit
+blanks only the entries it can change (the rectangular rule), and a clone starts
+with what its parent has kept: both come from the index of an entry. That index
+is worked out by the sheet (``sheet.Filing``); the store is given it and knows
+nothing else. The layers of one read go through all of it together: blank
+together, asked of the engine as one read, returned and kept as one tensor.
 
 Edits. A state's records are resolved before it runs (``witt.resolve``), each
 state from its own. An entry whose unit a ``set`` decides is known from the
@@ -48,32 +50,37 @@ import functools
 import gc
 import time
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import torch
 
 from .backends.base import Backend, BackendRequest, BackendResult
-from .compile import (LATENT_READ, CaptureKey, CompileError, Plan, State, StateKey,
-                      capture_key, capture_name, fmt_state, lower_ops, lower_reads, plan, state_key,
+from .compile import (LATENT_READ, CaptureKey, CompileError, Plan, State, StateKey, _Coverage,
+                      capture_keys, covered, fmt_state, lower_ops, lower_reads, plan, read_keys, state_key,
                       token_positions)
-from .core.sites import ModelSpec
-from .ir import GREEDY, Apply, Const, Prompt, Read, Run, Value, children, resolve_layers
+from .core.sites import TORCH_ONLY_MODULES, ModelSpec
+from .ir import GREEDY, Apply, Const, Prompt, Read, Run, Slice, Value, children, fmt, reads_in
 from .resolve import decided
 from .sheet import Filing
-from .store import Capture, Store, _empty, _select
-from .wire import Positions, WireOp, WireProgram
+from .store import Capture, Store, _empty, _select, whole
+from .wire import TOKENS, Positions, WireOp, WireProgram
 
-#: name -> (positions, rows) of one forward; TOKENS -> (positions, input token ids)
-Rows = Dict[str, Tuple[torch.Tensor, torch.Tensor]]
+#: Vectors are brought whole, where only part of them was asked for, up to this
+#: many bytes in one call of a backend (``Executor._bring_whole``).
+WHOLE_BYTES = 1 << 20
+
+#: capture -> (positions, rows) of one forward; TOKENS -> (positions, input token ids)
+Rows = Dict[Union[CaptureKey, str], Tuple[torch.Tensor, torch.Tensor]]
 
 
 @dataclass
 class LiveReads:
-    """Captures delivered while their states run: per state, the capture names,
-    and where each forward's rows go (``deliver(state key, rows)``, called from
-    the backend's thread, in forward order per state)."""
+    """Captures delivered while their states run: per state, which, and where
+    each forward's rows go (``deliver(state key, rows)``, called from the
+    backend's thread, in forward order per state)."""
 
-    captures: Dict[StateKey, Set[str]]
+    captures: Dict[StateKey, Set[CaptureKey]]
     deliver: Callable[[StateKey, Rows], None]
 
 
@@ -91,8 +98,7 @@ class Outcome:
     _spec: Optional[ModelSpec] = field(default=None, repr=False)
 
     def _probe_keys(self, reads: Sequence[Read]) -> list:
-        return sorted({(state_key(rd), capture_key(rd, l)) for rd in reads
-                       for l in resolve_layers(rd.region.layers, self._spec.n_layers)}, key=str)
+        return sorted({(state_key(rd), ck) for rd in reads for ck in capture_keys(rd, self._spec)}, key=str)
 
     def probe_leaves(self, reads: Sequence[Read]) -> List[torch.Tensor]:
         """The probes of grad reads: leaves whose gradient is the activation's."""
@@ -153,6 +159,10 @@ class Executor:
         """``prompts``, ``known_runs``: looked up by id, only those the wants
         involve. ``differentiable=False`` (under ``torch.no_grad()``): nothing is
         kept on an autograd graph, so every state can run on the forward backend."""
+        if len(wants) == 1 and not runs and live is None:
+            known = self._known(prompts, wants[0])
+            if known is not None:
+                return known
         # Compiling a large sweep allocates many small, acyclic objects; cyclic
         # collection passes over them cost ~30% at thousands of variants.
         paused = gc.isenabled()
@@ -177,6 +187,31 @@ class Executor:
         self.filing.copy(src, dst, *part)
 
     # -- one call ------------------------------------------------------------------
+    def _known(self, prompts: Mapping[str, Prompt], want: Value) -> Optional[Outcome]:
+        """``want`` from what is kept, without a plan: another look at what was
+        read before, as in a loop over it. None when it takes a plan: an entry is
+        blank, an edit was never checked, or a state is computed anew each time."""
+        def rows(key: StateKey, cks: Sequence[CaptureKey], pos: Positions, what) -> torch.Tensor:
+            return self.filing.read(prompts, prompts[key.prompt], key, cks, pos, what)
+
+        found, keys = {}, []
+        try:
+            for rd in reads_in(want):
+                key = state_key(rd)
+                p, sel = prompts.get(key.prompt), rd.region.tokens
+                if (p is None or rd.grad or (isinstance(sel, Slice) and sel.stop is None)
+                        or (rd.transform is not None and rd.transform.stale())
+                        or not all(patch.mark.checked and (patch.value is None or (
+                            type(patch.value) is Const and not patch.value.tensor.requires_grad))
+                            for patch in p.patches[:key.version])):
+                    return None
+                found[id(rd)] = _assemble(rd, prompts, self.spec, rows)
+                keys.append(key)
+        except CompileError:                             # not kept, or not there: the plan says which
+            return None
+        return Outcome(values=[evaluate_value(want, lambda rd: found[id(rd)])], outputs={}, plan=Plan({}, []),
+                       reused=keys)
+
     def _evaluate(self, prompts, wants, runs, known_runs, live, differentiable=True) -> Outcome:
         store = self.filing
         t0 = time.perf_counter()
@@ -198,6 +233,7 @@ class Executor:
                     todo.append(st)
                 else:
                     out.reused.append(st.key)    # nothing it is asked for is blank
+            self._bring_whole(todo)
             if todo:
                 self._run_stage(todo, prompts, grads, out, live)
                 ran.update(st.key.prompt for st in todo)
@@ -228,8 +264,8 @@ class Executor:
                 else:
                     st.fetch = self._blank(prompts, st)
                 if st.sources and self._runs(st):
-                    for key, ck, pos in st.sources:
-                        p.states[p.resolve(key)].ask(ck, pos)
+                    for key, cks, pos in st.sources:
+                        p.states[p.resolve(key)].ask(cks, pos)
 
     def _runs(self, st: State) -> bool:
         """Whether something a state is asked for is blank, or its sample is not drawn yet."""
@@ -237,16 +273,40 @@ class Executor:
             st.max_new_tokens > 0 and self.filing.sample(st.prompt, st.key) is None)
 
     def _blank(self, prompts, st: State) -> Dict[CaptureKey, Positions]:
-        """The entries a state is asked for that the store does not keep."""
-        blank, ask, p, key = {}, self.filing.blank, st.prompt, st.key
-        for ck, cover in st.asked.items():
-            need = cover.positions()
+        """The entries a state is asked for that the store does not keep. The
+        layers of one read are looked up together."""
+        def read(item):
+            ck, cover = item
+            return id(cover), ck.module, ck.cols, id(ck.transform), ck.grad
+
+        blank: Dict[CaptureKey, Positions] = {}
+        for _, layers in groupby(st.asked.items(), key=read):
+            cks, covers = zip(*layers)
+            need = covered(covers[0])
             if need.items is None and need.stop is None:
                 need = _to_the_end(need, st)
-            lacking = ask(prompts, p, key, ck, need)
-            if lacking is not None:
-                blank[ck] = lacking
+            blank.update(self.filing.blank(prompts, st.prompt, st.key, cks, need))
         return blank
+
+    def _bring_whole(self, todo: List[State]) -> None:
+        """Where a run is asked for part of a vector (some of its numbers, a
+        projection of it), have it bring the vector, when all of theirs take
+        little: a look at the next number then finds it here. More than that, a
+        sweep or whole rows of logits, and only what was asked for travels."""
+        parts = [(st, ck, vector) for st in todo for ck in st.fetch or ()
+                 if (ck.cols is not None or ck.transform is not None) and (vector := whole(ck)) is not None
+                 and ck.module not in TORCH_ONLY_MODULES]
+        size = getattr(self.dtype, "itemsize", 4)
+        if sum(st.fetch[ck].count * self.spec.width(ck.module) * size for st, ck, _ in parts) > WHOLE_BYTES:
+            return
+        for st, ck, vector in parts:
+            pos, also = st.fetch.pop(ck), st.fetch.get(vector)
+            if also is not None and also is not pos:
+                cover = _Coverage()
+                cover.add(pos)
+                cover.add(also)
+                pos = cover.positions()
+            st.fetch[vector] = pos
 
     # -- stages ----------------------------------------------------------------
     def _run_stage(self, todo: List[State], prompts, grads, out: Outcome,
@@ -274,15 +334,15 @@ class Executor:
         for backend, items in batches.values():
             t0 = time.perf_counter()
             reqs = [req for _, req in items]
-            if any(rd.live for r in reqs for rd in r.program.reads):
-                keys = [st.key for st, _ in items]
-                results = backend.execute(reqs, on_rows=lambda i, rows: live.deliver(keys[i], rows))
+            if live is not None and any(rd.live for r in reqs for rd in r.program.reads):
+                results = backend.execute(reqs, on_rows=lambda i, rows: live.deliver(
+                    items[i][0].key, _by_layer(reqs[i].program, rows)))
             else:
                 results = backend.execute(reqs)
             name = type(getattr(backend, "backend", backend)).__name__
             out.timings[name] = out.timings.get(name, 0.0) + time.perf_counter() - t0
-            for (st, _), res in zip(items, results):
-                self._keep(st, res, prompts, grads, out)
+            for (st, req), res in zip(items, results):
+                self._keep(st, req.program, res, prompts, grads, out)
 
     def _request(self, st: State, prompts, evaluate,
                  live: frozenset = frozenset()) -> Optional[BackendRequest]:
@@ -325,6 +385,8 @@ class Executor:
         here (``st.fetch``): a state on an autograd graph, or a watched one,
         runs in full."""
         sites = {(o.layer, o.module) for o in ops if o.kind == "set" and o.cols is None}
+        if not sites:
+            return False
         for ck in [k for k in st.fetch if (k.layer, k.module) in sites
                    and k.cols is None and k.transform is None and not k.grad]:
             known = decided(ops, ck.layer, ck.module, st.fetch[ck])
@@ -333,49 +395,51 @@ class Executor:
             positions, rows = known
             if self.dtype is not None:
                 rows = rows.to(self.dtype)       # as the model holds them
-            self.filing.fill(prompts, st.prompt, st.key, ck, positions, rows)
-            lacking = self.filing.blank(prompts, st.prompt, st.key, ck, st.fetch[ck])
-            if lacking is None:
-                del st.fetch[ck]
-            else:
-                st.fetch[ck] = lacking
+            self.filing.fill(prompts, st.prompt, st.key, (ck,), positions, rows[None])
+            lacking = self.filing.blank(prompts, st.prompt, st.key, (ck,), st.fetch.pop(ck))
+            st.fetch.update(lacking)
         return not st.fetch
 
-    def _keep(self, st: State, res: BackendResult, prompts, grads, out: Outcome) -> None:
+    def _keep(self, st: State, program: WireProgram, res: BackendResult, prompts, grads, out: Outcome) -> None:
         """Take a state's result: its entries into the store (or, when
         differentiable, kept for this call on the autograd graph), its sample
         and fed inputs kept while its prompt lives."""
         if st.max_new_tokens > 0 and res.output_ids:
             st.max_new_tokens = len(res.output_ids)      # it may have stopped before its last
-        names = {capture_name(k): k for k in st.coverage}
-        latent = res.result.reads.pop(LATENT_READ, None)
-        captures = {names[n]: Capture(*entry) if entry[1].numel()
-                    else _empty(self.spec, names[n], st.computed_limit())
-                    for n, entry in res.result.reads.items()}
-        if st.differentiable or st.parametric:           # of this call only: never kept
-            grads[st.key] = captures
-            for n, probe in res.result.probes.items():
-                out._probes[(st.key, names[n])] = Capture(captures[names[n]].positions, probe)
-        else:
-            for ck, c in captures.items():
-                self.filing.fill(prompts, st.prompt, st.key, ck, c.positions, c.rows)
+        latent, own = None, {}
+        for rd in program.reads:
+            positions, rows = res.result.reads[rd.name]
+            if rd.name == LATENT_READ:
+                latent = rows
+                continue
+            cks = read_keys(rd)
+            layers = rows[None] if isinstance(rd.layer, int) else rows
+            if not (st.differentiable or st.parametric):
+                self.filing.fill(prompts, st.prompt, st.key, cks, positions, layers)
+                continue
+            for i, ck in enumerate(cks):                 # of this call only: never kept
+                own[ck] = Capture(positions, layers[i]) if positions.numel() else _empty(
+                    self.spec, ck, st.computed_limit())
+            if rd.name in res.result.probes:
+                out._probes[(st.key, cks[0])] = Capture(positions, res.result.probes[rd.name])
+        if st.differentiable or st.parametric:
+            grads[st.key] = own
         if st.max_new_tokens > 0 and res.output_ids:
-            fed = latent[1].detach() if latent is not None and latent[1].numel() else None
+            fed = latent.detach() if latent is not None and latent.numel() else None
             self.filing.keep_sample(st.prompt, st.key, res.output_ids, fed)
         out.executed.append(st.key)
 
     # -- reading back ------------------------------------------------------------------
     def _reader(self, prompts, grads, plan: Plan) -> Callable[[Read], torch.Tensor]:
-        def rows(key: StateKey, ck: CaptureKey, pos: Positions, what: str) -> torch.Tensor:
+        def rows(key: StateKey, cks: Sequence[CaptureKey], pos: Positions, what) -> torch.Tensor:
             key = plan.resolve(key)
             own = grads.get(key)
             if own is not None:                          # of this call, on its graph
-                c = own.get(ck)
-                return _select(c if c is not None else _empty(self.spec, ck, None), pos, what)
+                return torch.stack([_select(own.get(ck) or _empty(self.spec, ck, None), pos, what) for ck in cks])
             st = plan.states[key]
             if not pos.is_explicit and pos.stop is None:
                 pos = _to_the_end(pos, st)
-            return self.filing.read(prompts, st.prompt, key, ck, pos, what)
+            return self.filing.read(prompts, st.prompt, key, cks, pos, what)
 
         def read(rd: Read) -> torch.Tensor:
             return _assemble(rd, prompts, self.spec, rows)
@@ -393,8 +457,9 @@ def _to_the_end(pos: Positions, st: State) -> Positions:
 # ---------------------------------------------------------------------------
 
 Captured = Callable[[StateKey, CaptureKey], Capture]
-#: (state, capture key, positions, what it is called in an error) -> one row a position
-RowsAt = Callable[[StateKey, CaptureKey, Positions, str], torch.Tensor]
+#: (state, a read's capture at each of its layers, positions, what it is called in
+#: an error) -> (layers, positions, width)
+RowsAt = Callable[[StateKey, Sequence[CaptureKey], Positions, object], torch.Tensor]
 
 
 def materialize(rd: Read, prompts: Dict[str, Prompt], spec: ModelSpec,
@@ -404,17 +469,41 @@ def materialize(rd: Read, prompts: Dict[str, Prompt], spec: ModelSpec,
     axis, as in the frontend's shape contract. ``captured`` may also return
     probes (for gradients): the shape logic is the same."""
     return _assemble(rd, prompts, spec,
-                     lambda key, ck, pos, what: _select(captured(key, ck), pos, what))
+                     lambda key, cks, pos, what: torch.stack([_select(captured(key, ck), pos, what) for ck in cks]))
 
 
 def _assemble(rd: Read, prompts: Dict[str, Prompt], spec: ModelSpec, rows: RowsAt) -> torch.Tensor:
-    region, key = rd.region, state_key(rd)
+    """In the frontend's shape, as a view of what ``rows`` gives."""
+    region = rd.region
     pos = token_positions(region.tokens, len(prompts[region.prompt]))
-    per_layer = [rows(key, capture_key(rd, layer), pos,
-                      f"{region.module}[{layer}] of {fmt_state(key)}")
-                 for layer in resolve_layers(region.layers, spec.n_layers)]
-    out = per_layer[0] if region.layers.is_scalar else torch.stack(per_layer, dim=1)
-    return out[0] if region.tokens.is_scalar else out
+    x = rows(state_key(rd), capture_keys(rd, spec), pos, _Named(rd))
+    if region.tokens.is_scalar:
+        x = x[:, 0]
+        return x[0] if region.layers.is_scalar else x
+    return x[0] if region.layers.is_scalar else x.transpose(0, 1)
+
+
+class _Named:
+    """What a read is called in an error: said only there."""
+
+    __slots__ = ("rd",)
+
+    def __init__(self, rd: Read):
+        self.rd = rd
+
+    def __str__(self) -> str:
+        return f"{self.rd.region.module}[{fmt(self.rd.region.layers)}] of {fmt_state(state_key(self.rd))}"
+
+
+def _by_layer(program: WireProgram, rows: Dict[str, Tuple[torch.Tensor, torch.Tensor]]) -> Rows:
+    """One forward's live rows by capture, a read of several layers as one of each."""
+    out: Rows = {TOKENS: rows[TOKENS]} if TOKENS in rows else {}
+    for rd in program.reads:
+        if rd.name in rows:
+            positions, x = rows[rd.name]
+            out.update((ck, (positions, layer)) for ck, layer in zip(
+                read_keys(rd), (x,) if isinstance(rd.layer, int) else x.unbind(0)))
+    return out
 
 
 def evaluate_value(v: Value, read: Callable[[Read], torch.Tensor],
@@ -433,6 +522,8 @@ def evaluate_value(v: Value, read: Callable[[Read], torch.Tensor],
             out = evaluate_value(v, read, memo)
             memo[key] = out.detach() if isinstance(out, torch.Tensor) and out.requires_grad else out
         return memo[key]
+    if isinstance(v, Read):
+        return read(v)                                   # as it is kept: whoever takes it copies it
 
     def done(a):
         """An argument with every value in it replaced by its tensor."""
@@ -452,7 +543,7 @@ def evaluate_value(v: Value, read: Callable[[Read], torch.Tensor],
         elif isinstance(x, Const):
             memo[id(x)] = x.current()
         elif isinstance(x, Read):
-            memo[id(x)] = read(x)
+            memo[id(x)] = read(x).contiguous()           # for an operation, laid out as its shape says
         elif isinstance(x, Apply):
             waiting = [c for c in children(x) if id(c) not in memo]
             if waiting:

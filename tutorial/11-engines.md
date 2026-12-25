@@ -22,11 +22,13 @@ samplers.
    `cache_salt`, `ignore_eos`, results in `meta_info`).
 3. vLLM: `docs/vllm-integration.md`; `witt/backends/vllm/plugin.py`
    (`VLLMRuntime`, `WorkerExtension`, `install`: the wrapped
-   `execute_model`, `EagerKernels`, `_capture_resident_sites`);
+   `execute_model`, `EagerKernels`, `OwnTables`);
    `witt/backends/vllm/__init__.py` (`extra_args`, `collective_rpc("witt_take")`).
-4. `witt/backends/serving/graph.py`: CUDA-graph-resident edits. Why can a
-   decode-time steering vector stay inside a captured graph when a read
-   generally cannot?
+4. `witt/backends/serving/graph.py`: decode graphs with edits and reads in
+   them, recorded while the engine serves; `graphs.py` beside each `plugin.py`
+   records one with the engine's own code. What is fixed when a graph is
+   recorded, and what is written before each replay, so that one graph serves
+   other vectors, other tokens and other requests?
 5. `scripts/check_hooks.py`: every engine internal witt relies on, checked
    at setup. When an engine upgrade breaks witt, this is what fails first.
 
@@ -43,7 +45,7 @@ WITT_SERVING=vllm sbatch -q devel --gpus=1 -t 30 -o logs/a11-vllm-%j.out \
 ```
 
 The checks run the engine's oracle comparisons (`tests/test_serving.py`) and
-the graph-resident suite on the tiny qwen3. The full matrix, every family on
+the decode-graph suite (`tests/test_engine_graphs.py`) on the tiny qwen3. The full matrix, every family on
 both engines and both configurations, is `scripts/test_families.sh` (see the
 README). A job runs the tree as it is when the job *starts*: don't switch
 branches while one is queued (`assign.py` prints the commit it checked). If
@@ -56,18 +58,19 @@ does, with witt's DEBUG log on, and prints each request's manifest (`res.meta`):
 ```bash
 sbatch -q devel --gpus=1 -t 20 -o logs/trace-%j.out \
     --wrap "source scripts/env.sh && witt_python scripts/trace_request.py"
-sbatch -q devel --gpus=1 -t 20 -o logs/trace-graph-%j.out \
-    --wrap "source scripts/env.sh && witt_python scripts/trace_request.py --graph"
+sbatch -q devel --gpus=1 -t 20 -o logs/trace-eager-%j.out \
+    --wrap "source scripts/env.sh && WITT_GRAPH_AFTER=never witt_python scripts/trace_request.py"
 # and both again with WITT_SERVING=vllm exported first
 ```
 
 1. How many forwards did each request take part in, and how many ran eagerly
    or inside CUDA graphs (`forwards`, `eager_forwards`, `graph_forwards`)?
-   Why are they all eager without `--graph`, and which become graph forwards
-   with it?
+   Which forward is always eager, which decode steps still are in the first
+   request but not in the third, and why are they all with
+   `WITT_GRAPH_AFTER=never`?
 2. `runtime_totals` counts since the engine started, for every request:
-   how many times was the device plan built, and how many times reused?
-   Which request reused it, and why that one?
+   how many times was the device plan built, and how many times reused? How
+   many graphs were recorded, and why does the second request need its own?
 3. Do the same on vLLM and write down the differences, including what
    `graph_bypasses` counts on each engine.
 
@@ -81,10 +84,11 @@ sbatch -q devel --gpus=1 -t 20 -o logs/trace-graph-%j.out \
 3. Requests are submitted with `ignore_eos` and exactly `max_new_tokens`.
    Which part of the framework depends on knowing a run's length before it
    runs?
-4. A request with edits forces its forwards off CUDA graphs unless every edit
-   is graph-resident. What does a forward that holds one instrumented request
-   and 63 plain ones cost the 63? (`test_clean_neighbor_is_bitwise_unaffected`
-   checks correctness; what about speed?)
+4. Until the graph for its kind of edit is recorded, a request with edits
+   takes its steps off the engine's compiled path. What does such a step cost
+   the 63 plain requests in the same batch? And a step in the recorded graph?
+   (`test_clean_requests_after_edits_are_unaffected` checks correctness; what
+   about speed?)
 5. A next-token log-probability read is answered from the engine's own
    logprobs, not by the runtime (`client.prepare`, `answer_logprobs`). Why is
    that both faster and exact?
@@ -137,5 +141,7 @@ the test that would show it.
 
 Run `scripts/bench_kernels.py` (your A10 benchmark) on the GPU and add the
 numbers to your A10 answer: do the slice thresholds hold where they were meant
-to? Then run `scripts/bench_overhead.py` on both engines. Compare an instrumented decode with a clean one, eager and
-graph-resident. Explain the numbers in terms of what you read in A10.
+to? Then run `scripts/bench_bare.py` on both engines: the engine alone, witt
+with nothing edited, and witt with edits and reads, in the recorded graphs and
+(`WITT_GRAPH_AFTER=never`) without them. Explain the numbers in terms of what
+you read in A10.

@@ -291,3 +291,11 @@ def test_a_reply_must_be_this_chats_to_keep_its_edits(fm):
     d = c.add_assistant(g)                                        # another chat's: a text
     assert [r.tokens for r in d.edits] == [ir.Slice(len(d), None)]
     check(d, [ASK, {"role": "assistant", "content": g.text}])
+
+
+def test_a_chat_shows_its_messages(fm):
+    c = fm.chat("Who are you?").add_assistant("A cat.").add_user("Really? " * 20)
+    first, *said = repr(c).split(",\n")
+    assert first == f"Chat({c.id} @v0, {len(c)} tokens"
+    assert [s.strip() for s in said[:2]] == ["user: 'Who are you?'", "assistant: 'A cat.'"]
+    assert said[2].strip().startswith("user: 'Really? Really?") and said[2].endswith("...')")

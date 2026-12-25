@@ -36,7 +36,8 @@ from __future__ import annotations
 import operator
 import sys
 import weakref
-from typing import Callable, List, Optional, Sequence, Tuple
+from difflib import get_close_matches
+from typing import Callable, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 
@@ -119,9 +120,11 @@ class Location:
         return rd if len(self.feat) == 1 else ir.Apply(_unflatten, (rd, self.feat))
 
     def unreadable(self) -> str:
-        return (f"{self.label()} names positions a generation of the prompt will produce: edit "
-                f"them here, and read them through the generation (g = p.generate(n); "
-                f"g[:][layer].{self.module})")
+        n, t = len(self.root), self.tokens
+        what, it = ((f"token {t.i}, and the prompt's are 0 to {n - 1}", "it") if isinstance(t, ir.Index)
+                    else ("tokens past the prompt's", "them"))
+        return (f"{self.label()} names {what}: a generation of the prompt will produce {it}. Edit {it} "
+                f"here, and read {it} in the generation: g = p.generate(n); g[:][layer].{self.module}")
 
     def label(self) -> str:
         """The address as it would be written."""
@@ -151,7 +154,8 @@ class Location:
         """The place ``value[key]`` is, when the key picks tokens, layers, heads
         or a run of features (by index, slice, or a list of distinct tokens or
         layers); None when it does not name a place (a mask, a computed index,
-        a single feature, two lists pairing up): the value is then indexed."""
+        a single feature, two lists pairing up): the value is then indexed, and
+        a change of what that names is worked out in ``inplace.py``."""
         axes = self.axes()
         key = _expand(key, len(axes))
         if key is None:
@@ -161,6 +165,8 @@ class Location:
         for (kind, n), k in zip(axes, key):
             if type(k) is slice and k == slice(None):
                 continue
+            if kind in ("tokens", "layers"):
+                self._check(kind, _index(k), n)
             if kind == "tokens":
                 if self.open_ended or n is None:
                     return None
@@ -198,6 +204,17 @@ class Location:
         if lists > 1:
             return None
         return Location(self.root, self.version, tokens, layers, self.module, cols, feat)
+
+    def _check(self, kind: str, i: Optional[int], n: Optional[int]) -> None:
+        """An index past the tokens, or the layers, of a value: as a rule one of
+        its numbers was meant."""
+        if i is None or n is None or -n <= i < n:
+            return
+        at, one, width = f"{_written(self)}.{self.module}", kind[:-1], self.feat[-1]
+        number = (f". Number {i} of each {one} is {at}[..., {i}]"
+                  if len(self.feat) == 1 and -width <= i < width else "")
+        raise IndexError(f"index {i} is out of bounds for an axis of size {n}: it picks a {one}, "
+                         f"and {at} has {n}{number}")
 
 
 def _unflatten(x: torch.Tensor, feat: Tuple[int, ...]) -> torch.Tensor:
@@ -247,19 +264,19 @@ def _in_range(i: int, n: int) -> int:
 
 def _compose(current: List[int], k) -> Optional[ir.Sel]:
     """A selection of ``current`` (absolute tokens or layers) by one index
-    component, as a selector; None when it is not one (a mask, a step, a repeat)."""
+    component, as a selector; None when it is not one (a mask, a repeat)."""
     n = len(current)
     one = _index(k)
     if one is not None:
         return ir.Index(current[_in_range(one, n)])
     if type(k) is slice:
         a, b, step = k.indices(n)
-        if step != 1 or a >= b:
+        if step < 1 or a >= b:
             return None
-        sub = current[a:b]
+        sub = current[a:b:step]
     elif isinstance(k, (list, tuple, range)) or (
             isinstance(k, torch.Tensor) and k.dim() == 1
-            and k.dtype != torch.bool and not k.is_floating_point()):
+            and k.dtype not in (torch.bool, torch.uint8) and not k.is_floating_point()):
         idx = k.tolist() if isinstance(k, torch.Tensor) else list(k)
         if not idx or any(isinstance(i, bool) or not isinstance(i, int) for i in idx):
             return None
@@ -301,13 +318,20 @@ def place(loc: Location) -> ActivationRef:
 
 def bind(ref: ActivationRef, key) -> ActivationRef:
     """``ref[key]`` of an address: each component binds the next axis; once the
-    module is bound, the rest index the value."""
+    module is bound, the rest is an index of the value."""
+    out, rest = bound(ref, key)
+    return out[rest] if rest else out
+
+
+def bound(ref: ActivationRef, key) -> Tuple[ActivationRef, tuple]:
+    """``ref[key]`` of an address as (what it binds, the index left for the value)."""
     if type(key) is not tuple:
-        return ref._bind(key)
-    out = ref
-    for k in key:
-        out = out._bind(k) if out._meta is None and out._why is None else out[k]
-    return out
+        return ref._bind(key), ()
+    for i, k in enumerate(key):
+        if not ref._is_address:
+            return ref, key[i:]
+        ref = ref._bind(k)
+    return ref, ()
 
 
 def bind_next(pre: Location, key) -> ActivationRef:
@@ -317,19 +341,78 @@ def bind_next(pre: Location, key) -> ActivationRef:
         if isinstance(key, str):
             if key in LAST_LAYER_MODULES:                # p[-1]["logits"], as p[-1].logits
                 return bind_next(Location(root, pre.version, pre.tokens, ir.Index(-1)), key)
-            raise SiteError(f"bind a layer before the module {key!r} "
-                            f"(addressing is root[tokens][layers].module)")
+            last = root._model.spec.n_layers - 1
+            if key in MODULES:
+                raise SiteError(f"{key} is a hidden state at a layer (0 to {last}): name it before "
+                                f"the module, {_written(pre)}[layer].{key}")
+            raise SiteError(f"after the token comes the layer, a number from 0 to {last}, not {key!r}")
         layers = ir.sel(key)
         ir.resolve_layers(layers, root._model.spec.n_layers)         # a bad layer fails here
         return address_at(Location(root, pre.version, pre.tokens, layers))
     if not isinstance(key, str):
-        raise SiteError(f"the third axis is the module, by name; got {key!r}")
+        raise SiteError(f"after the token and the layer comes the module, by its name: "
+                        f"{_written(pre)}.resid_post, not {key!r}")
     return place(Location(root, pre.version, pre.tokens, pre.layers,
                           root._check_module(key, pre.layers)))
 
 
+def _written(loc: Location) -> str:
+    """An address as its user writes it, whatever they call the prompt."""
+    return "".join(["p" if loc.root._run_id is None else "g",
+                    *(f"[{ir.fmt(s)}]" for s in (loc.tokens, loc.layers) if s is not None)])
+
+
+def completed(ref: ActivationRef) -> str:
+    """An address that lacks its module (and layer, and tokens), as it could go on."""
+    while ref._group is not None:
+        ref = ref._group[0]
+    at = _written(ref._prefix) if ref._prefix is not None else "p[token]"
+    return at + ("" if ref.depth == 2 else "[layer]") + ".resid_post"
+
+
+def of_text(text: str, layers: str) -> str:
+    """Why a text is no value, and what is."""
+    return (f"a hidden state is numbers, and {text!r} is text. What can be used here is the hidden "
+            f"state of a text: m.prompt({text!r})[-1][{layers}].resid_post")
+
+
 class _NoSuchModule(SiteError, AttributeError):
     """A SiteError that ``hasattr`` and ``getattr(x, name, default)`` understand."""
+
+
+_NoSuchModule.__module__, _NoSuchModule.__qualname__ = SiteError.__module__, SiteError.__qualname__
+
+
+def _no_attribute(message: str, name: str) -> AttributeError:
+    """An AttributeError to which Python adds no "Did you mean": the name is right, its place is not."""
+    e = AttributeError(message)
+    e.name, e.obj = name, None
+    return e
+
+
+#: What is looked for on a prompt under other names, and where it is.
+_ELSEWHERE = {
+    **dict.fromkeys(("copy", "fork", "branch"), "a copy, to edit further, is p.clone()"),
+    **dict.fromkeys(("undo", "reset", "clear", "revert", "restore"),
+                    "an edit stays. A p.clone() made before it is as it was, and m.prompt(p.text) starts again"),
+    **dict.fromkeys(("next", "next_word", "next_words", "next_token", "next_tokens", "predict"),
+                    "what may come next is p[-1].logits.words()"),
+    **dict.fromkeys(("run", "answer", "complete", "output"), "p.generate(10).text goes on with the text"),
+}
+
+
+def public(owner) -> List[str]:
+    """The names an object's class has, beside those of every ``ActivationRef``."""
+    return sorted({n for c in type(owner).__mro__ if c not in (ActivationRef, object)
+                   for n in vars(c) if n[:1] != "_" and n != "depth"})
+
+
+def missing(owner, name: str, elsewhere: Mapping[str, str]) -> str:
+    """What to say of a name an object does not have: where to look, or what there is."""
+    names = public(owner)
+    near = get_close_matches(name, names, 2)
+    return f"a {type(owner).__name__} has no {name!r}: " + (
+        elsewhere.get(name) or (f"did you mean {' or '.join(near)}?" if near else f"it has {', '.join(names)}"))
 
 
 def module(ref: ActivationRef, name: str) -> ActivationRef:
@@ -337,15 +420,19 @@ def module(ref: ActivationRef, name: str) -> ActivationRef:
     depth = ref.depth
     if name in MODULES:
         if depth is None or depth < 1:
-            raise AttributeError(f"{name} is read at tokens and a layer: "
-                                 f"p[tokens][layers].{name} (e.g. p[-1][5].{name})")
+            layer = "" if name in LAST_LAYER_MODULES else "[5]"
+            raise _no_attribute(f"{name} is a hidden state of a token at a layer: name these first, "
+                                f"p[token][layer].{name}, as in p[-1]{layer}.{name}", name)
         return ref._bind(name)
-    if depth == 2:
-        raise _NoSuchModule(f"unknown module {name!r}; valid: {', '.join(MODULES)}")
     if depth is None or depth < 1:
-        raise AttributeError(f"{type(ref).__name__!r} object has no attribute {name!r}")
-    raise AttributeError(f"{name!r}: an address has no values until it names a module "
-                         f"(root[tokens][layers].module)")
+        raise AttributeError(missing(ref, name, _ELSEWHERE))
+    if ref._prefix is not None and name in public(ref._prefix.root):
+        raise AttributeError(f"{name!r} is of the whole text: {'p' if ref._prefix.root._run_id is None else 'g'}.{name}")
+    if depth == 2:
+        near = [n for n in MODULES if name in n or n in name] or get_close_matches(name, MODULES, 3)
+        hint = f" (did you mean {' or '.join(near)}?)" if near else ""
+        raise _NoSuchModule(f"unknown module {name!r}{hint}; valid: {', '.join(MODULES)}")
+    raise AttributeError(f"{name!r}: an address has no values until it names a module, as in {completed(ref)}")
 
 
 def describe(ref: ActivationRef) -> str:
@@ -356,7 +443,8 @@ def describe(ref: ActivationRef) -> str:
     if ref._group is not None:
         return f"ActivationRef({len(ref._group)} x {ref._group[0]!r})"
     pre = ref._prefix
-    return f"ActivationRef({pre.label()})"
+    said = pre.root._said(pre.tokens)
+    return f"ActivationRef({pre.label()}{': ' + said if said else ''})"
 
 
 def locations(ref: ActivationRef) -> List[Location]:
@@ -386,7 +474,7 @@ def trace(ref: ActivationRef) -> tuple:
         numbers = set()
         for layer in ir.resolve_layers(loc.layers, spec.n_layers):
             numbers.update(sheet.trace(loc.version, pos, layer, loc.module, prompts, spec, loc.cols))
-        out.extend(sheet.describe(sorted(numbers)))
+        out.extend(sheet.describe(sorted(numbers), said=root._said))
     return tuple(out)
 
 
@@ -395,8 +483,11 @@ def view(t: ActivationRef, key) -> Optional[ActivationRef]:
     seen by both, as with a tensor and a slice of it. None when the key does
     not name a place (``Location.narrow``)."""
     if t._group is not None:
-        out = group_getitem(t, key)
-        return out if out is not NotImplemented and out._is_place else None
+        chosen, rest = pick(t._group, key) or ([], ())
+        if isinstance(chosen, ActivationRef):
+            return view(chosen, rest) if rest else chosen
+        parts = [view(m, rest) for m in chosen] if rest else chosen
+        return stacked(parts) if parts and all(p is not None for p in parts) else None
     sub = t._loc.narrow(key)
     if sub is None:
         return None
@@ -405,20 +496,102 @@ def view(t: ActivationRef, key) -> Optional[ActivationRef]:
     return out
 
 
+def _is_mask(k) -> bool:
+    """A boolean mask: a tensor, an array or a list of them, as torch takes it."""
+    if isinstance(k, TENSORS):
+        return k.dtype in (torch.bool, torch.uint8) and k.dim() > 0
+    if type(k) is list:
+        while type(k) is list and k:
+            k = k[0]
+        return isinstance(k, bool)
+    return getattr(k, "dtype", None) == bool and k.ndim > 0
+
+
+def indices(t: ActivationRef, key):
+    """``key`` with every mask in it as the indices where it is True, which is
+    how torch reads one: the shape of what it picks is known without a run. A
+    mask still to be computed stays as it is."""
+    parts = key if type(key) is tuple else (key,)
+    if not any(_is_mask(k) for k in parts) or ref_module._lazies(parts, []) or (t._meta is None and t._loc is None):
+        return key
+    shape = t.shape if t._meta is not None else [n or 1 for _, n in t._loc.axes()]
+    torch.zeros(()).expand(shape)[key]                   # torch's own error for one that does not fit
+    out: list = []
+    for k in parts:
+        out.extend(torch.as_tensor(k).nonzero(as_tuple=True) if _is_mask(k) else [k])
+    return tuple(out)
+
+
+def within(t: ActivationRef, key) -> Optional[Tuple[ActivationRef, Optional[tuple]]]:
+    """``t[key]`` as (a place, the index of the features in it): its tokens and
+    layers bound as an address binds them, and the rest of the index, for the
+    features alone (None: all of them). None when the index says it in no such
+    way: tokens and features in pairs, a token twice, computed tokens."""
+    key = indices(t, key)
+    axes = t._loc.axes()
+    parts = None if any(_is_mask(k) for k in (key if type(key) is tuple else (key,))) else _expand(key, len(axes))
+    if parts is None:
+        return None
+    n = sum(kind in ("tokens", "layers") for kind, _ in axes)
+    lists = [i for i, k in enumerate(parts) if type(k) is not slice and _index(k) is None]
+    if lists and min(lists) < n <= max(lists):           # torch pairs a list of tokens with one of features
+        return None
+
+    def whole(some) -> bool:
+        return all(type(k) is slice and k == slice(None) for k in some)
+    where, rest = parts[:n], parts[n:]
+    features = None if whole(rest) else (Ellipsis, *rest)
+    if whole(where):
+        return t, features
+    loc = t._loc.narrow((*where, *[slice(None)] * len(rest)))
+    return None if loc is None else (place(loc), features)
+
+
+def features(t: ActivationRef, a: int, b: int) -> ActivationRef:
+    """The place that is the features [a, b) of ``t``, heads counted flat."""
+    if t._group is not None:
+        return stacked([features(m, a, b) for m in t._group])
+    loc = t._loc
+    c0 = loc.cols[0] if loc.cols is not None else 0
+    return place(Location(loc.root, loc.version, loc.tokens, loc.layers, loc.module, (c0 + a, c0 + b), [b - a]))
+
+
+def current(t: ActivationRef) -> ActivationRef:
+    """The place as its prompt is now, edits made through other handles
+    included: what an in-place change that reads it reads, as of memory."""
+    if t._group is not None:
+        return stacked([current(m) for m in t._group])
+    loc = t._loc
+    return t if loc.version == loc.root.version else place(loc.at(loc.root.version))
+
+
 def narrower(t: ActivationRef, key) -> ActivationRef:
-    """``t[key]`` of an edit-only place: a narrower place (heads, layers, a
-    run of features; of a group, its members first), or its error."""
+    """``t[key]`` of an activation that can be edited, not read (tokens to come;
+    a group whose selections differ in shape): a narrower place, or some of its
+    features, edit-only too; or the error of an index that says neither."""
     why, error = t._why
     if t._group is not None:
-        out = _index_members(t._group, key)
-        if out is NotImplemented:
+        picked = pick(t._group, key)
+        if picked is None:
             raise error(f"this index does not name members of the group. {why}")
-        return out
-    sub = t._loc.narrow(key)
-    if sub is None:
-        raise error(f"this index does not name a place that can be edited. {why}")
-    out = place(sub)
-    _join(out, t)
+        chosen, rest = picked
+        if isinstance(chosen, ActivationRef):
+            return chosen[rest] if rest else chosen
+        parts = [m[rest] for m in chosen] if rest else chosen
+        if all(p._is_place for p in parts) or (
+                all(p._meta is not None for p in parts) and len({tuple(p.shape) for p in parts}) == 1):
+            return stacked(parts)
+    else:
+        out = view(t, key)
+        if out is not None:
+            return out
+        part = within(t, key)
+        if part is None:
+            raise error(f"this index does not name a place that can be edited. {why}")
+        if not ref_module._lazies(part[1], []):
+            torch.zeros(()).expand(t._loc.feat)[part[1]]             # an index out of range fails here
+    out = ActivationRef._new(t._model, None, None, (t,))
+    out.__dict__["_why"] = t._why
     return out
 
 
@@ -430,6 +603,8 @@ def _join(handle: ActivationRef, base: ActivationRef) -> None:
         family = base._family = [weakref.ref(base)]
     if handle._group is None:
         handle._family = family
+    if len(family) >= 64 and not len(family) & (len(family) - 1):      # now and then: those that are gone
+        family[:] = [r for r in family if r() is not None]
     family.append(weakref.ref(handle))
 
 
@@ -466,18 +641,24 @@ def advance(ref: ActivationRef) -> None:
         if h._meta is not None:
             h._node, h._value = ir.Apply(torch.stack, ([m._node for m in h._group],)), None
     for h in views:
-        root, chain = h._view
-        h._node, h._value, h._red = ref_module._replay(root, chain)._node, None, None
+        new = ref_module._replay(*h._view)
+        h._node, h._value, h._red, h._group = new._node, None, None, new._group
 
 
-def is_current(value, ref: ActivationRef) -> bool:
-    """Whether ``value`` is the place ``ref`` itself as it is now: assigning it
-    back changes nothing (how ``p[3][5].resid_post += v`` ends, after the ``+=``)."""
-    if not isinstance(value, ActivationRef) or not value._is_place:
+def versions(ref: ActivationRef) -> tuple:
+    """The version each of a ref's prompts is at now."""
+    return tuple([loc.root.version for loc in locations(ref)])
+
+
+def handed_back(value, ref: ActivationRef) -> bool:
+    """Whether ``value`` is the place ``ref``, just changed in place through
+    ``value``: how ``p[3][5].resid_post += v`` ends, after the ``+=``. Nothing is
+    left to do. Any other assignment of an activation to itself (``x[...] = x``)
+    is one like the rest: the place holds that value from then on."""
+    if not isinstance(value, ActivationRef) or not value._is_place or value._wrote != versions(value):
         return False
     a, b = locations(value), locations(ref)
-    return len(a) == len(b) and all(x.same_place(y) and x.version == x.root.version
-                                    for x, y in zip(a, b))
+    return len(a) == len(b) and all(x.same_place(y) for x, y in zip(a, b))
 
 
 def require_closed(place, what: str) -> None:
@@ -488,17 +669,26 @@ def require_closed(place, what: str) -> None:
             raise TypeError(
                 f"{what} needs the activation's own value, and {loc.label()} covers positions "
                 f"a generation will produce. There, use an edit computed where the activation "
-                f"is: +=, *= by a number, zero_(), fill_(), = a constant, project_out_(), "
+                f"is: +=, -=, *=, /=, zero_(), fill_(), = a constant, project_out_(), "
                 f"clamp_along_(), add_normed_(), add_lowrank_(), set_features_(), scale_features_()")
 
 
+def write(todo: Sequence[Tuple[ActivationRef, str, object, float]]) -> None:
+    """Record edits, (place, op, value, scale) each (at every member of a group;
+    a value with a leading member axis gives row i to member i). All of them
+    are checked before the first is recorded."""
+    patches = []
+    for place, op, value, scale in todo:
+        values = [value] if place._group is None else _per_member(place, value)
+        patches += [(loc.root, loc.root._patch(loc, op, v, scale))
+                    for loc, v in zip(locations(place), values)]
+    for root, patch in patches:
+        root._ir_prompt.patches.append(patch)            # the prompt's version is their number
+
+
 def edit(place, op: str, value=None, scale: float = 1.0) -> None:
-    """Record one edit at a place (every member of a group; a value with a
-    leading member axis gives row i to member i)."""
-    locs = locations(place)
-    values = _per_member(place, value) if len(locs) > 1 else [value]
-    for loc, v in zip(locs, values):
-        loc.root._write(loc, op, v, scale)
+    """Record one edit at a place, which then shows it."""
+    write([(place, op, value, scale)])
     advance(place)
 
 
@@ -512,9 +702,9 @@ def _per_member(place, value) -> list:
         return [value] * n
     first = members[0]
     member_shape = None if first._meta is None else first.shape
-    if value.dim() >= 1 and value.shape[0] == n and (
-            member_shape is None or value.dim() == len(member_shape) + 1):
-        return [value[i] for i in range(n)]
+    if value.dim() >= 1 and value.shape[0] in (1, n) and (
+            value.shape[0] == n if member_shape is None else value.dim() == len(member_shape) + 1):
+        return [value[i if value.shape[0] == n else 0] for i in range(n)]
     return [value] * n
 
 
@@ -552,6 +742,7 @@ def route(place, on=(), off=(), eps: float = 1e-2):
 def block(place, keys=None):
     """Attention knockout: one (heads, keys) mask per location, from its head
     and key selection."""
+    patches = []
     for loc in locations(place):
         if loc.module != "attn_pattern":
             raise TypeError("block_ edits attention patterns: p[tokens][layer].attn_pattern")
@@ -578,7 +769,9 @@ def block(place, keys=None):
                 raise ValueError(f"the block leaves query {q} no key to attend to in head "
                                  f"{starved[0]} (every key up to it is blocked)")
         whole = Location(loc.root, loc.version, loc.tokens, loc.layers, loc.module)
-        loc.root._write(whole, "block", mask, 1.0)
+        patches.append((loc.root, loc.root._patch(whole, "block", mask, 1.0)))
+    for root, patch in patches:
+        root._ir_prompt.patches.append(patch)
     advance(place)
     return place
 
@@ -588,11 +781,20 @@ def block(place, keys=None):
 # ---------------------------------------------------------------------------
 
 def assign(ref, value) -> None:
-    """``place = value``: a ``set``, unless the value is the place itself, just
-    edited in place (``p[3][5].resid_post += v`` assigns the result back)."""
+    """``place = value``: a ``set`` of the value as it is at this line, unless it
+    is the place itself, just edited in place (``p[3][5].resid_post += v``
+    assigns the result back)."""
     if not (isinstance(ref, ActivationRef) and ref._is_place):
-        raise TypeError("assign to an activation (root[tokens][layers].module), not to a value")
-    if not is_current(value, ref):
+        if isinstance(ref, ActivationRef) and ref._is_address and ref.depth:
+            if ref.depth == 1 and isinstance(value, str):
+                raise TypeError(f"the words of a prompt stay as they are: for others make another "
+                                f"prompt, m.prompt(...). What can change is a hidden state, {completed(ref)}")
+            raise TypeError(f"say which hidden state to set: {completed(ref)} = ... "
+                            f"(or another module: {', '.join(MODULES)})")
+        raise TypeError("assign to an activation (p[token][layer].module), not to a value")
+    if not handed_back(value, ref):
+        if isinstance(value, str):
+            raise TypeError(of_text(value, ir.fmt(locations(ref)[0].layers)))
         if not isinstance(value, (torch.Tensor, ActivationRef, int, float)):
             try:
                 value = torch.as_tensor(value)           # an array, a list: as a tensor
@@ -655,33 +857,49 @@ def group_getitem(t: ActivationRef, key):
     """Index a group's stacked tensor: the first axis picks members, the rest
     index each member (so a place stays a place, and a reduction stays where
     the activation lives). NotImplemented: index the stacked value instead."""
-    return _index_members(t._group, key)
-
-
-def _index_members(members: list, key):
-    key = key if type(key) is tuple else (key,)
-    if not key or key[0] is Ellipsis or key[0] is None:
+    picked = pick(t._group, key)
+    if picked is None:
         return NotImplemented
-    first, rest = key[0], key[1:]
-    one = _index(first)
-    if one is not None:
-        m = members[_in_range(one, len(members))]
-        return m[rest] if rest else m
-    if type(first) is slice:
-        chosen = members[first]
-    elif isinstance(first, (list, range)) and all(isinstance(i, int) and not isinstance(i, bool)
-                                                 for i in first):
-        chosen = [members[_in_range(i, len(members))] for i in first]
-    else:
-        return NotImplemented
-    if not chosen:
-        return NotImplemented
+    chosen, rest = picked
+    if isinstance(chosen, ActivationRef):
+        return chosen[rest] if rest else chosen
     if not rest:
         return stacked(chosen)
     parts = [m[rest] for m in chosen]
     if not all(isinstance(p, ActivationRef) for p in parts):
         return NotImplemented
     return stacked(parts)
+
+
+def pick(members: List[ActivationRef], key) -> Optional[Tuple[object, tuple]]:
+    """An index of a group's stacked tensor as (the members its first axis
+    picks, the index in each): one member for an integer, else a list of them.
+    None when member by member is not what torch makes of it: a mask first, a
+    list of members (which torch pairs with another list), lists with a slice
+    between them (whose axis torch puts first)."""
+    key = key if type(key) is tuple else (key,)
+    first, rest = (key[0], key[1:]) if key else (Ellipsis, ())
+    if first is None or any(k is Ellipsis for k in rest) and first is Ellipsis:
+        return None
+    lists = [i for i, k in enumerate(k for k in rest if _index(k) is None)
+             if not (type(k) is slice or k is None or k is Ellipsis)]
+    if lists and lists[-1] - lists[0] + 1 != len(lists):
+        return None
+    if first is Ellipsis:                                # every member, the same trailing index
+        m = members[0]
+        axes = len(m._loc.axes()) if m._loc is not None else m.dim() if m._meta is not None else 0
+        return (list(members), key if rest else ()) if sum(k is not None for k in rest) <= axes else None
+    one = _index(first)
+    if one is not None:
+        return members[_in_range(one, len(members))], rest
+    if type(first) is slice:
+        chosen = members[first]
+    elif isinstance(first, (list, range)) and not lists and all(
+            isinstance(i, int) and not isinstance(i, bool) for i in first):
+        chosen = [members[_in_range(i, len(members))] for i in first]
+    else:
+        return None
+    return (chosen, rest) if chosen else None
 
 
 def value_for(loc: Location, op: str, value):
@@ -701,15 +919,34 @@ def value_for(loc: Location, op: str, value):
     if op in edits.ROW_VALUED:
         target = _value_shape(loc)
         if not edits.broadcasts(tuple(value.shape), target):
-            hint = (" (positions a generation will produce take one value for every token)"
+            hint = (" (positions a generation will produce take one value for every token; to "
+                    "change what each of them has, edit in place: x *= 0.5, x += v)"
                     if loc.open_ended or loc.lead is None else "")
-            raise ValueError(f"a value of shape {tuple(value.shape)} does not broadcast to "
-                             f"{loc.label()}, of shape {target} (token? layer? features){hint}")
+            raise ValueError(f"a value of shape {tuple(value.shape)} does not broadcast to {loc.label()}, "
+                             f"which holds {_in_words(loc, target)}, shape {target}"
+                             f"{hint or _which_token(tuple(value.shape), target, loc)}")
         if len(loc.feat) > 1:                           # (heads, width) -> one flat feature axis
             k = len(loc.feat)
             full = torch.broadcast_shapes(tuple(value.shape), loc.feat)
             value = value.expand(full).reshape(*full[:-k], -1)
     return (value._node if lazy else ir.Const(value, version(value))), (value if lazy else None)
+
+
+def _in_words(loc: Location, shape: Tuple[int, ...]) -> str:
+    """The axes of a place: ``4 tokens x 1024 numbers``."""
+    names = [name for name, s in (("token", loc.tokens), ("layer", loc.layers)) if not s.is_scalar]
+    names += ["head", "number"] if len(loc.feat) > 1 else ["number"]
+    return " x ".join(f"{n} {name}{'' if n == 1 else 's'}" for n, name in zip(shape, names))
+
+
+def _which_token(got: Tuple[int, ...], target: Tuple[int, ...], loc: Location) -> str:
+    """What to do about the states of some tokens given to another number of them."""
+    k = len(target) - (not loc.tokens.is_scalar)         # the axes of one token
+    if len(got) != k + 1 or got[1:] != target[len(target) - k:]:
+        return ""
+    n = 1 if loc.tokens.is_scalar else target[0]
+    return (f". The value is of {got[0]} tokens and the place of {n}: take one of them, value[-1] for "
+            f"the last{'' if n == 1 else ', and each token gets it'}")
 
 
 def _value_shape(loc: Location) -> Tuple[int, ...]:
@@ -723,8 +960,9 @@ def _value_shape(loc: Location) -> Tuple[int, ...]:
     return tuple(lead) + loc.feat
 
 
-__all__ = ["Location", "address_at", "advance", "assign", "bind", "bind_next", "block", "clamp_value",
-           "describe", "each", "edit", "group", "group_getitem", "is_current", "locations", "module",
-           "narrower", "place", "require_closed", "route", "stacked", "trace", "value_for", "view"]
+__all__ = ["Location", "address_at", "advance", "assign", "bind", "bind_next", "block", "bound",
+           "clamp_value", "completed", "current", "describe", "each", "edit", "features", "group", "group_getitem",
+           "handed_back", "indices", "locations", "module", "narrower", "of_text", "pick", "place", "require_closed",
+           "route", "stacked", "trace", "value_for", "versions", "view", "within", "write"]
 
 ref_module.address = sys.modules[__name__]            # ref.py addresses through this module

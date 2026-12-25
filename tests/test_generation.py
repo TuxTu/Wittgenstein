@@ -28,9 +28,10 @@ def test_a_generation_ends_at_the_token_asked_for(fm, whole):
     full, n = whole
     end = full.token_ids[n - 1]
     g = fm.prompt(TEXT).generate(20, stop=end, **HOW)
-    assert "up to 20 tokens" in repr(g)                      # how many is not known yet
+    assert g._count is None                                  # how many is not known yet
+    assert f"{n} tokens: {g.text!r}" in repr(g)              # shown, it has run
     assert g.token_ids == full.token_ids[:n] and g.text == fm.tokenizer.decode(g.token_ids)
-    assert f"{n} tokens" in repr(g) and len(g) == n - 1      # the last is not fed back
+    assert len(g) == n - 1                                   # the last is not fed back
     h = g[:][1].resid_post
     assert h.shape == (n - 1, fm.d_model) and same(h, full[:n - 1][1].resid_post)
     assert same(g[-1][2].resid_post, full[n - 2][2].resid_post)

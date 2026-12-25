@@ -174,9 +174,16 @@ As built, the builder's choices within those (the places to push back on):
 - **The layout.** See "The index is a position, then an edit" below: one
   table for a sequence, layer and module; within it each edit's version is a
   sorted list of tokens with a vector each. **[built]**
-- **Part of an entry** (a feature slice, one attention head, a reduction made
-  where the activation lives, such as selected logits) is kept as that part; a
-  partial read never fills the whole entry. **[built]**
+- **Part of an entry** (one number, a feature slice, one attention head, a
+  reduction made where the activation lives, such as a norm or selected
+  logits): a small read brings the whole entry, and the part, like every later
+  part or reduction of it, is worked out from that. Up to 1 MB in one call
+  (`execute.WHOLE_BYTES`); more than that, whole rows of logits or a sweep over
+  many tokens and layers, and only the part travels and is kept, as that part.
+  Still only entries that are referred to: a neighbouring token, layer or
+  module is not. **[built 2026-12-24]** Until then a part was always kept as
+  that part, and a loop over the numbers of one vector ran the model once for
+  each of them.
 - **The store is given an index and knows nothing else** (the designer,
   2026-11-29: "The store only cares if the index given is valid and nothing
   else"; "the distinguish of tokens should be managed … outside"). Its key
@@ -203,7 +210,12 @@ As built, the builder's choices within those (the places to push back on):
   vectors of one edit's version are held together in one tensor. One tensor
   for the whole table, sorted by token then edit, was built first and made a
   sweep of 1,000 edited copies of a prompt three times slower (237 to 733 µs
-  a variant), since every edit copied the table. **[built]**
+  a variant), since every edit copied the table. **[built]** Since 2026-12-24 the
+  layers one read returned are held together as well: one tensor, which the
+  tables of those layers point into. The index is as it was; the size limit
+  drops such a tensor at once. Filing the 28 layers of the last token of 256
+  prompts one by one took longer than running a small model on them.
+  **[built]**
 - **Every prompt owns its tables; the version is the prompt's own time**
   (the designer, 2026-11-30: "we need … a temporal order of the edits"; "the
   corner record is good"). An edit is one line on its prompt: its corner and
@@ -247,7 +259,8 @@ As built, the builder's choices within those (the places to push back on):
   (2026-11-30); it had been built on 2026-09 and widened on 2026-11-28.
   **[settled; built 2026-11-30]**
 - **Part of a vector is taken from the whole vector when that is kept.**
-  **[built 2026-11-29]**
+  **[built 2026-11-29]** Since 2026-12-24 reductions are too: a norm, a mean, a
+  projection, the likeliest tokens (`transforms.of_vector`).
 - **Not kept:** what a state on an autograd graph returns, and what a state
   with a trained edit value does. Both run in full, every time. **[built]**
 - **Lifetime.** Entries go with their prompt (a vector a clone also points
@@ -258,9 +271,10 @@ As built, the builder's choices within those (the places to push back on):
   each look reads the store. A value computed from activations keeps its own
   result (§6a). **[built]**
 - **The collapse** (`witt/resolve.py`). A record hidden behind a later `set`
-  of the same units, whole, is dropped; `set` / `add` / `scale` on the same
-  units compose into one `a·x + b` for each group of tokens with the same
-  trace; single-token records are stacked into one write. Edits of other kinds
+  of the same units, whole, is dropped; `set` / `put` / `add` / `scale` / `mul`
+  on the same units compose into one `a·x + b`, and the features a `put` holds,
+  for each group of tokens with the same trace; single-token records are
+  stacked into one write. Edits of other kinds
   stay as steps, in order. Three limits, each from a wrong result found in
   testing: a `set` of a feature slice hides nothing (an edit of another kind in
   between may have read the slice into other features); a scale by zero is not
@@ -352,27 +366,53 @@ interfaces", and from the settled items above.
   edit; witt's own edits end in an underscore. The rule is torch's memory
   model: whatever would change `x`'s memory edits the activation. Views
   (basic indexing, `x.T`, `x.view`, `x.detach()`, ... detected as shared
-  storage on meta tensors) write through; so does a symbolic selection of
+  storage on meta tensors) write through, those of a computed value too
+  (2026-12-23); so does a symbolic selection of
   tokens or layers (§3), where torch would copy; a mask or a list of features
   gives a value. The handle
   an edit is made through then shows the newest version (in-place returns
   self), and so do its views; every other handle stays the snapshot §4
   settles, except that an in-place change reads the activation as it is now.
   Numbers taken out (`cpu()`, `numpy()`) of an activation are copies.
-- **An assignment of a·x + b of the place itself is native.** **[built]**
-  `x[...] = x * a + b` (x the place as it is now; `*`, `/`, unary `-` by a
-  number, `+`/`-` of any value, copies and same-dtype casts) records the edits
-  `x *= a; x += b` instead of a `set` that reads x first: one run instead of
-  two, and it reaches positions a generation will produce, as the in-place
-  form does. The numbers are the same (each step rounds as torch rounds each
-  operation). A stale handle's value (read before another edit) stays a `set`.
+- **What a line records** (`witt/frontend/inplace.py`). **[built 2026-12-23]**
+  §4 taken at its word, for every spelling:
+  - An assignment sets the value its right side has at that line, whatever it
+    is made of. `x[...] = x` holds what is there. (Only the assignment Python
+    itself adds after an in-place operator, `p[3][5].resid_post += v`, records
+    nothing more.)
+  - `+=`, `-=`, `*=`, `/=`, `zero_`, `neg_` act while the model runs, at every
+    token and layer as it comes, by a number or by a tensor. Any other in-place
+    function reads the numbers there are and sets its result.
+  - A line changes the entries it names and leaves the others to the model.
+    What an address says (tokens, layers, heads, a run of features) is a
+    narrower place. Any other part (one feature, a list of them, a mask,
+    `x.T[0]`, `x.view(-1)[:5]`) becomes one record on the tokens and layers it
+    names, whose value says which features: `add` has 0 at the others, `mul`
+    (new) the factor 1, `put` (new) `NaN`, for "left alone". That value is what
+    the same call makes of a plain tensor, so no indexing rule is written twice.
+    `mul` by a mask and an `add` would say `put` in two steps, but `0 · ∞` is
+    `NaN`, and `router_logits[..., experts] = -inf` is a line people write.
+  - Checked against plain transformers with hooks, not against the oracle,
+    which reads the records and so cannot tell that a line recorded the wrong
+    one (`tests/test_meaning.py`: 48 random programs, 24 on groups, 48 through
+    views, 64 on computed values against torch).
+- **An assignment of a·x + b of the place itself is native.** **[withdrawn
+  2026-12-23]** Built on 2026-11-16: `x[...] = x * a + b` was recorded as
+  `x *= a; x += b`, to save the run that reads `x`. That is another statement
+  (§4: the operand is read at version *v*). Over several layers the edit of
+  each layer came on top of the one below: on Qwen3-0.6B,
+  `p[3][10:16].resid_post = p[3][10:16].resid_post + v` moved layer 15 by 187
+  where the line says 33. And a later edit further down changed the value that
+  had been assigned. Such a line reads `x` again, one more run; `x *= a; x += b`
+  remains for those who mean it.
 - **Prompts with the same tokens share what is kept.** **[withdrawn
   2026-11-30]** Every prompt owns its tables now (§5a); a clone starts with
   its parent's index. Code that makes its prompts afresh in a loop runs each
   one.
 - **A computed value is the tensor it holds.** **[built]** Once looked at, a
   value (not an activation) behaves as its plain tensor: in-place operations
-  change it, later operations use it as it is; `requires_grad_()` gives that
+  change it, through its views too (until 2026-12-23 `y[0].zero_()` was lost),
+  later operations use it as it is; `requires_grad_()` gives that
   tensor, a trainable leaf (what an optimizer takes).
 - **Reductions by recognition** (`x @ B.T`, `logits[..., ids]`,
   `log_softmax(-1)[..., ids]`, `topk`, ...) instead of methods. **[built]**
@@ -450,6 +490,7 @@ before building; the rest of the rules are the builder's choices, each
 | plain-object handles of five classes (`Ref`, `Expr`, `Reduced`, `Lens`, `Stacked`; built 2026-10, replaced 2026-11-16) | not used as tensors: `float(x)` refused, `==` was identity, and edit methods shadowed torch's pure ones (`x.add(v)` edited). The plain type itself was not the fault: `ActivationRef` is one |
 | a `torch.Tensor` subclass for the bound level, with `Prompt` / `Address` / `Target` as separate classes above and beside it (built 2026-11-16, replaced 2026-11-22) | the hierarchy was no longer one self-similar type (§3), and a list of tokens stopped being a view; the designer wants witt's own type, tensor-like only at the smallest unit |
 | `compute`-only materialization, `witt.grad`, readout methods (`project`, `logprob`, `features`, `head`) | each was a second interface for something PyTorch already spells |
+| recording an assignment as something cheaper than the value it assigns (`x[...] = a * x + b` as `x *= a; x += b`; `x[...] = x` as nothing; built 2026-11-16, withdrawn 2026-12-23) | another meaning over several layers, and after a later edit further down; speed is the user's to ask for, with `*=` and `+=` |
 
 The `../witt-proto` prototype reflects an earlier iteration (`Span × Site`).
 Its backend half — interventions compiled to index operations over a flat

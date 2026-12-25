@@ -49,8 +49,9 @@ def test_captures_at_every_site_match_the_oracle(tp, oracle, tokenizer):
 
 
 def test_edits_across_the_shard_boundary(tp, oracle, tokenizer):
-    """A head-sized slice of attn_z straddling the two ranks' columns, an add on
-    mlp_act, and a stream edit: each rank applies its part."""
+    """A head-sized slice of attn_z straddling the two ranks' columns, factors and
+    numbers for features of all heads, an add on mlp_act, and a stream edit:
+    each rank applies its part."""
     ids = encode(tokenizer, PROMPT)
     s, P = tp.spec, len(ids)
     half, dh = s.n_heads * s.head_dim // 2, s.head_dim
@@ -60,18 +61,27 @@ def test_edits_across_the_shard_boundary(tp, oracle, tokenizer):
                   cols=(half - dh // 2, half + dh // 2)),
            WireOp(at(s, 0.5), "resid_post", Positions.range(1, P), "add",
                   value=torch.randn(s.hidden_size, generator=g) * 2)]
+    heads = [l for l in range(s.n_layers) if s.missing(l, "attn_z") is None]
+    lh, width = heads[len(heads) // 2], s.n_heads * dh
+    left = torch.rand(width, generator=g) > 0.3               # the features a put leaves alone
+    numbers = torch.randn(width, generator=g)
+    ops += [WireOp(lh, "attn_z", Positions.range(1, P), "mul", value=0.5 + torch.rand(width, generator=g)),
+            WireOp(lh, "attn_z", Positions.list([2, 4]), "put", value=numbers.masked_fill(left, float("nan")))]
     lm = next((l for l in range(s.n_layers) if s.missing(l, "mlp_act") is None), None)
     if lm is not None:
         ops.append(WireOp(lm, "mlp_act", Positions.list([2, 3]), "add",
                           value=torch.randn(s.intermediate_size, generator=g)))
     reads = [WireRead("z", lz, "attn_z", Positions.range(0, P)),
+             WireRead("heads", lh, "attn_z", Positions.range(0, P)),
              WireRead("post", at(s, 0.8), "resid_post", Positions.range(0, P))]
     prog = WireProgram(ops=ops, reads=reads)
     prog = WireProgram(ops=ops + natural_pins(oracle, ids, prog), reads=reads)
     a, b = run(tp, ids, prog).result, run(oracle, ids, prog).result
     assert torch.equal(a["z"][:, half - dh // 2:half + dh // 2].float(),
                        torch.zeros(P, dh))                     # set exactly, on both ranks' halves
+    assert torch.equal(a["heads"][[2, 4]][:, ~left].float(), numbers[~left].bfloat16().float().expand(2, -1))
     close("z", a["z"], b["z"])
+    close("heads", a["heads"], b["heads"])
     close("post", a["post"], b["post"])
 
 

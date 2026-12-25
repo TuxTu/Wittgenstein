@@ -2,6 +2,7 @@
 the records do when applied one by one, in order; each state is resolved from
 its own records, so a reference to an earlier state is not affected; a read
 that a ``set`` decides is known without the model."""
+import math
 import random
 
 import pytest
@@ -12,6 +13,7 @@ from witt.resolve import decided, resolve
 from witt.wire import Positions, WireOp
 
 D, N = 8, 12                                       # features, tokens (an open-ended range runs to N)
+NAN = math.nan                                     # in a ``put``: this feature is left alone
 
 
 def apply_in_order(ops, x: torch.Tensor, site=(3, "resid_post")) -> torch.Tensor:
@@ -24,7 +26,7 @@ def apply_in_order(ops, x: torch.Tensor, site=(3, "resid_post")) -> torch.Tensor
         if not idx.numel():
             continue
         c0, c1 = o.cols if o.cols is not None else (0, x.shape[1])
-        value = o.value if o.value is None or o.value.dim() == 1 or o.kind not in ("set", "add") \
+        value = o.value if o.value is None or o.value.dim() == 1 or o.kind not in edits.ROW_VALUED \
             else o.value[vrows]
         x[idx, c0:c1] = edits.apply(o.kind, x[idx, c0:c1], value, o.scale)
     return x
@@ -46,7 +48,10 @@ def rng_positions(rng):
     return Positions.list(rng.sample(range(N), rng.randrange(1, 6)))
 
 
-def rng_op(rng, g, kinds=("set", "add", "scale", "project_out"), sliced=True):
+KINDS = ("set", "put", "add", "scale", "mul", "project_out")
+
+
+def rng_op(rng, g, kinds=KINDS, sliced=True):
     kind, pos = rng.choice(kinds), rng_positions(rng)
     cols = (2, 6) if sliced and rng.random() < 0.15 else None
     width = D if cols is None else cols[1] - cols[0]
@@ -58,6 +63,8 @@ def rng_op(rng, g, kinds=("set", "add", "scale", "project_out"), sliced=True):
     count = pos.count
     per_token = count is not None and rng.random() < 0.5
     value = torch.randn(count, width, generator=g) if per_token else torch.randn(width, generator=g)
+    if kind == "put":                                # some of the features, the same or not at each token
+        value = value.masked_fill(torch.rand(value.shape if rng.random() < 0.5 else width, generator=g) < 0.6, NAN)
     return op(kind, pos, value, cols=cols)
 
 
@@ -94,6 +101,39 @@ def test_every_earlier_state_resolves_from_its_own_records(seed):
         want = apply_in_order(ops[:k], x)
         assert torch.allclose(apply_in_order(resolve(ops[:k]), x), want, atol=1e-5, rtol=1e-5), (seed, k)
     assert len(ops) == 10                            # the records themselves are never touched
+
+
+@pytest.mark.parametrize("seed", range(100))
+def test_features_set_to_infinity_stay_so(seed):
+    """Banned experts: −∞ at some features, again at others, more edits before and
+    after. No step makes a 0·∞ that the records do not make."""
+    rng, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    ops = [rng_op(rng, g, kinds=("put", "put", "put", "add", "scale", "mul", "set"), sliced=False)
+           for _ in range(rng.randrange(2, 9))]
+    for o in ops:
+        if o.kind == "put" and rng.random() < 0.7:
+            o.value = torch.where(o.value.isnan(), o.value, -math.inf)
+    x = torch.randn(N, D, generator=g)
+    want, got = apply_in_order(ops, x), apply_in_order(resolve(ops), x)
+    assert torch.allclose(got, want, atol=1e-5, rtol=1e-5, equal_nan=True), (seed, ops)
+
+
+def test_statements_on_some_features_are_one_step():
+    """x[..., [0, 2]] = 1; x[..., [2, 5]] = -inf; x[..., 0:1] ...: one ``put``, whatever their number."""
+    def put(at, v):
+        row = torch.full((D,), NAN)
+        row[at] = v
+        return op("put", Positions.range(0, N), row)
+    ops = [put([0, 2], 1.0), put([2, 5], -math.inf), put([5], 3.0)]
+    out = resolve(ops)
+    assert len(out) == 1 and out[0].kind == "put"
+    x = torch.randn(N, D, generator=torch.Generator().manual_seed(0))
+    assert torch.equal(apply_in_order(out, x), apply_in_order(ops, x))
+    many = [op("scale", Positions.range(0, N), scale=2.0), op("mul", Positions.range(0, N), torch.arange(float(D))),
+            *ops, op("add", Positions.range(0, N), torch.ones(D)), op("scale", Positions.range(0, N), scale=3.0)]
+    out = resolve(many)
+    assert [o.kind for o in out] == ["mul", "add", "put"]
+    assert torch.allclose(apply_in_order(out, x), apply_in_order(many, x), atol=1e-5)
 
 
 def test_a_set_hides_what_was_recorded_before_it():
@@ -180,7 +220,7 @@ def test_decided_entries_are_what_the_model_would_hold(seed):
     """Run the records on NaN: a unit that comes out a number does not depend
     on the model. ``decided`` names only such units, with those numbers."""
     rng, g = random.Random(seed), torch.Generator().manual_seed(seed)
-    ops = [rng_op(rng, g, kinds=("set", "set", "add", "scale", "project_out")) for _ in range(rng.randrange(1, 8))]
+    ops = [rng_op(rng, g, kinds=("set", *KINDS)) for _ in range(rng.randrange(1, 8))]
     truth = apply_in_order(ops, torch.full((N, D), float("nan")))
     for candidate in (ops, resolve(ops)):
         got = decided(candidate, 3, "resid_post", Positions.range(0, N))

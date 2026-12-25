@@ -66,7 +66,8 @@ plan(prompts, wants, runs, spec, known_runs=()) -> Plan
   the forward backend. A gradient read of a generation's own positions is
   refused: a sample is not differentiable, its replay is.
 * **Captures**: reads of one state at one canonical site with the same feature
-  slice, transform and grad flag are unioned into one capture.
+  slice, transform and grad flag are unioned into one capture. A read of several
+  layers is a capture at each of them (`capture_keys`).
 * **Merging**: a prompt-only state that runs on the forward backend is served
   by a generation of the same prompt version (`Plan.alias`), which computes
   those positions anyway. (An attention pattern is as wide as its run's
@@ -104,10 +105,14 @@ plan(prompts, wants, runs, spec, known_runs=()) -> Plan
   autograd graph, tensor values) is lowered from the newest state lowered
   before it and the patches added since (`Prompt.lowered`), so a loop of edits
   and reads lowers each patch once; a patch is validated once (`Mark.checked`).
+* **Reads** (`lower_reads`): the captures of one module at the same tokens, slice
+  and transform go out as one read of several layers, however many there are. A
+  run then returns one tensor for them, which is kept as it is.
 * **Resolving** (`witt/resolve.py`, applied by `lower_ops`): the ops of one
   state, in fewer steps that do the same. An op hidden behind a later whole
-  `set` of the same positions is dropped; `set`, `add` and `scale` at one site
-  and feature slice compose into one `a·x + b` per group of positions with the
+  `set` of the same positions is dropped; `set`, `put`, `add`, `scale` and
+  `mul` at one site and feature slice compose into one `a·x + b`, and the
+  features a `put` leaves set, per group of positions with the
   same trace; single-position writes are stacked into one. Ops of other kinds
   stay as steps, in order. A run of ops is replaced only when that takes fewer
   steps, and a site with one op keeps its tensor objects. The patches are not
@@ -118,11 +123,13 @@ plan(prompts, wants, runs, spec, known_runs=()) -> Plan
 ```python
 Positions.range(start, stop=None) · Positions.list([...])
 WireOp(layer, module, positions, kind, value=None, scale=1.0, cols=None, source=None)
-    kind: one of witt.edits.KIND: set | add | scale | project_out | feature_set | feature_scale |
-          lowrank | clamp | add_normed | route | block | feedback
+    kind: one of witt.edits.KIND: set | put | add | scale | mul | project_out | feature_set |
+          feature_scale | lowrank | clamp | add_normed | route | block | feedback
 WireRead(name, layer, module, positions, cols=None, transform=None, grad=False, live=False)
+    layer: one, or several as a tuple
 WireProgram(ops, reads, spec)
 WireResult(reads={name: (positions, data)}, probes={name: zero probe})
+    data: (positions, width); of a read of several layers (layers, positions, width)
 ```
 
 Semantics every backend implements identically:
@@ -154,6 +161,9 @@ Semantics every backend implements identically:
    *p − 1* while generating (latent steps).
 9. A `grad` read inserts a zero probe at its rows: the gradient of anything
    downstream with respect to the probe is the gradient with respect to the site.
+    A gradient read has one layer. A backend may also take a program with a read
+    for each layer (`WireProgram.by_layer`) and put the results together
+    (`together`), as the torch backend and the oracle do.
 10. A `live` read is also handed over while the request runs:
     `execute(requests, on_rows)` calls `on_rows(i, {name: (positions, rows),
     TOKENS: (positions, input token ids)})` with the rows of request *i*'s

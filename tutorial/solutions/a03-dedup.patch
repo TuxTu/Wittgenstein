@@ -1,8 +1,8 @@
 diff --git a/witt/compile.py b/witt/compile.py
-index 4d2edb7..72781de 100644
+index 8f744e7..28905c7 100644
 --- a/witt/compile.py
 +++ b/witt/compile.py
-@@ -221,6 +221,7 @@ def plan(prompts: Dict[str, Prompt], wants: Sequence[Value], runs: Sequence[Run]
+@@ -305,6 +305,7 @@ def plan(prompts: Mapping[str, Prompt], wants: Sequence[Value], runs: Sequence[R
      stages = _stages(states)
      _mark_differentiable(stages, states, differentiable)
      alias = _ride_along(states)
@@ -10,7 +10,7 @@ index 4d2edb7..72781de 100644
      if alias:
          stages = _stages(states)
      _check_computed(states)
-@@ -366,6 +367,27 @@ def _ride_along(states: Dict[StateKey, State]) -> Dict[StateKey, StateKey]:
+@@ -452,6 +453,27 @@ def _ride_along(states: Dict[StateKey, State]) -> Dict[StateKey, StateKey]:
      return alias
  
  
@@ -37,4 +37,4 @@ index 4d2edb7..72781de 100644
 +
  def _check_computed(states: Dict[StateKey, State]) -> None:
      for st in states.values():
-         limit = st.computed_limit()
+         limit, checked = st.computed_limit(), None

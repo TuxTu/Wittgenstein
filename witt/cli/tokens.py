@@ -9,29 +9,10 @@ from __future__ import annotations
 
 from typing import List, Sequence, Tuple
 
+from ..frontend.words import pieces
 from .width import TAB, cell_width, clean, text_width
 
 MARK = "·"
-
-
-def pieces(tokenizer, ids: Sequence[int]) -> List[str]:
-    """The text each token contributes, so that the pieces join to the decoded
-    text: a leading space stays with its word whatever the vocabulary spells it
-    as (``Ġ``, ``▁``), and a character split over several tokens is shown at
-    the token that completes it (the ones before show ``�``)."""
-    def decode(a: int, b: int) -> str:
-        return tokenizer.decode(list(ids[a:b]), skip_special_tokens=False,
-                                clean_up_tokenization_spaces=False)
-    out: List[str] = []
-    start = read = 0                      # ids[start:read]: context already shown
-    for i in range(len(ids)):
-        before, now = decode(start, read), decode(start, i + 1)
-        if now.endswith("�") and i + 1 < len(ids) and not decode(i, i + 1).strip("�"):
-            out.append("�")          # the bytes of a character that is not whole yet
-            continue
-        out.append(now[len(before):] if now.startswith(before) else decode(i, i + 1))
-        start, read = read, i + 1
-    return out
 
 
 class TokenView:

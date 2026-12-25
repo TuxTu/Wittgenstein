@@ -43,6 +43,7 @@ the same tensor, and captures are recomputed but not recorded again.
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from typing import Dict, List, Optional, Sequence, Union
 
 import torch
@@ -369,6 +370,9 @@ class TorchBackend:
         ``on_rows``: live rows, handed over after each forward, in this thread."""
         for r in requests:
             validate(r.program, self.spec)
+        programs = [r.program for r in requests]
+        requests = [replace(r, program=r.program.by_layer()) for r in requests]
+        deliver = None if on_rows is None else (lambda i, rows: on_rows(i, programs[i].together(rows)))
         results: List[Optional[BackendResult]] = [None] * len(requests)
         grad = [self._differentiable(r) for r in requests]
         order = sorted(range(len(requests)), key=lambda i: (grad[i], len(requests[i].input_ids)))
@@ -377,16 +381,18 @@ class TorchBackend:
             if self.recurrent and forward.cut(requests[i]):
                 # A linear-attention cache drops the padding mask once it holds
                 # state: a prefill cut into segments runs unpadded, alone.
-                self._run_batch(requests, [i], results, on_rows)
+                self._run_batch(requests, [i], results, deliver)
                 continue
             longest = len(requests[i].input_ids) + requests[i].max_new_tokens
             if batch and (grad[batch[0]] != grad[i]
                           or (len(batch) + 1) * longest > self.max_batch_tokens):
-                self._run_batch(requests, batch, results, on_rows)
+                self._run_batch(requests, batch, results, deliver)
                 batch = []
             batch.append(i)
         if batch:
-            self._run_batch(requests, batch, results, on_rows)
+            self._run_batch(requests, batch, results, deliver)
+        for program, res in zip(programs, results):
+            res.result.reads = program.together(res.result.reads)
         return results
 
     @staticmethod
@@ -418,14 +424,14 @@ class TorchBackend:
         lens = [len(r.input_ids) for r in reqs]
         T = max(lens)
         pads = [T - n for n in lens]
+        steps = max(r.max_new_tokens for r in reqs)
         ids = torch.full((B, T), self.pad_id, dtype=torch.long)
-        mask = torch.zeros((B, T), dtype=torch.long)
+        mask = torch.ones((B, T + steps), dtype=torch.long)     # of the tokens to come, too
         for b, r in enumerate(reqs):
             ids[b, pads[b]:] = torch.tensor(r.input_ids, dtype=torch.long)
-            mask[b, pads[b]:] = 1
+            mask[b, :pads[b]] = 0
         ids, mask = ids.to(dev), mask.to(dev)
         pos_ids = (mask.cumsum(-1) - 1).clamp_min(0)
-        steps = max(r.max_new_tokens for r in reqs)
         chunks: List[Dict[str, list]] = [dict() for _ in reqs]
         probes: List[Dict[str, torch.Tensor]] = [dict() for _ in reqs]
         generated: List[List[int]] = [[] for _ in reqs]
@@ -466,18 +472,17 @@ class TorchBackend:
                        reqs, generated, windows)
             past = out.past_key_values if out is not None else None
         for k in range(1, steps + 1):
-            for b in range(B):
+            for b, token in enumerate(tokens.tolist()):
                 if left[b]:
-                    generated[b].append(int(tokens[b]))
+                    generated[b].append(token)
                     left[b] = 0 if generated[b][-1] in reqs[b].stop else left[b] - 1
             if not any(left):
                 break
-            mask = torch.cat([mask, torch.ones((B, 1), dtype=mask.dtype, device=dev)], dim=1)
-            step_pos = torch.tensor([[lens[b] + k - 1] for b in range(B)], device=dev)
+            here = T + k - 1                                # the column of the tokens fed back now
             steps_at = [(b, lens[b] + k - 1, 1) if left[b] else (b, 0, 0) for b in range(B)]
             fwd = self._plan(steps_at, reqs, pads, prefill=False, feedback=feedback)
-            out = self._forward(fwd, input_ids=tokens[:, None], attention_mask=mask,
-                                position_ids=step_pos, past_key_values=past, use_cache=True)
+            out = self._forward(fwd, input_ids=tokens[:, None], attention_mask=mask[:, :here + 1],
+                                position_ids=pos_ids[:, here:here + 1], past_key_values=past, use_cache=True)
             past = out.past_key_values
             tokens = sample(out.logits[:, -1], reqs, gen)
             _hand_over(deliver, fwd.collect(chunks, probes, tokens, keep_graph), reqs, generated, steps_at)
@@ -547,10 +552,10 @@ def sample(logits: torch.Tensor, reqs: Sequence[BackendRequest], generator) -> t
     reaching top_p (nucleus). ``generator``: the backend's, or one per row (a
     seeded request's own, so its sample does not depend on its batch)."""
     dev = logits.device
-    temps = torch.tensor([r.sampling.temperature for r in reqs], device=dev, dtype=torch.float32)
     greedy = logits.argmax(-1)
-    if bool((temps == 0).all()):
+    if all(r.sampling.temperature == 0 for r in reqs):
         return greedy
+    temps = torch.tensor([r.sampling.temperature for r in reqs], device=dev, dtype=torch.float32)
     z = logits.float() / temps.clamp_min(1e-6)[:, None]
     V = z.shape[-1]
     ks = [r.sampling.top_k if 0 < r.sampling.top_k < V else V for r in reqs]
@@ -559,8 +564,8 @@ def sample(logits: torch.Tensor, reqs: Sequence[BackendRequest], generator) -> t
         kth = z.topk(max(ks), dim=-1).values.gather(1, (k - 1)[:, None])
         z = z.masked_fill(z < kth, float("-inf"))
     probs = torch.softmax(z, dim=-1)
-    ps = torch.tensor([r.sampling.top_p for r in reqs], device=dev, dtype=torch.float32)
-    if bool((ps < 1).any()):                # outside the smallest set reaching top_p: never
+    if any(r.sampling.top_p < 1 for r in reqs):     # outside the smallest set reaching top_p: never
+        ps = torch.tensor([r.sampling.top_p for r in reqs], device=dev, dtype=torch.float32)
         sp, idx = probs.sort(dim=-1, descending=True)
         sp = sp.masked_fill(sp.cumsum(-1) - sp >= ps[:, None], 0.0)
         probs = torch.zeros_like(probs).scatter_(1, idx, sp)

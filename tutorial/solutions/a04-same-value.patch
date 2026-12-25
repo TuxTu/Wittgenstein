@@ -1,24 +1,22 @@
 diff --git a/docs/compile-interface.md b/docs/compile-interface.md
-index 3c3d4cc..38fad7e 100644
+index 5274b0a..49bb88f 100644
 --- a/docs/compile-interface.md
 +++ b/docs/compile-interface.md
-@@ -104,8 +104,9 @@ plan(prompts, wants, runs, spec, known_runs=()) -> Plan
-   state, in fewer steps that do the same. An op hidden behind a later whole
-   `set` of the same positions is dropped; `set`, `add` and `scale` at one site
-   and feature slice compose into one `a·x + b` per group of positions with the
+@@ -109,7 +109,8 @@ plan(prompts, wants, runs, spec, known_runs=()) -> Plan
+   `set` of the same positions is dropped; `set`, `put`, `add`, `scale` and
+   `mul` at one site and feature slice compose into one `a·x + b`, and the
+   features a `put` leaves set, per group of positions with the
 -  same trace; single-position writes are stacked into one. Ops of other kinds
--  stay as steps, in order. A run of ops is replaced only when that takes fewer
-+  same trace; writes of one kind whose value is the same tensor are joined
-+  into one over all their positions; single-position writes are stacked into
-+  one. Ops of other kinds stay as steps, in order. A run of ops is replaced only when that takes fewer
++  same trace; writes of one kind whose value is the same tensor are joined into
++  one over all their positions; single-position writes are stacked into one. Ops of other kinds
+   stay as steps, in order. A run of ops is replaced only when that takes fewer
    steps, and a site with one op keeps its tensor objects. The patches are not
    touched: every version is resolved from its own.
- 
 diff --git a/witt/resolve.py b/witt/resolve.py
-index 8badb53..f4c9f50 100644
+index 0e518ff..c2dba66 100644
 --- a/witt/resolve.py
 +++ b/witt/resolve.py
-@@ -37,6 +37,7 @@ from typing import Dict, List, Optional, Tuple
+@@ -40,6 +40,7 @@ from typing import Dict, List, Optional, Tuple
  
  import torch
  
@@ -26,7 +24,7 @@ index 8badb53..f4c9f50 100644
  from .wire import FAR as _FAR
  from .wire import Positions, WireOp, ranges_index
  
-@@ -188,8 +189,9 @@ def _compose(run: List[WireOp]) -> List[WireOp]:
+@@ -192,8 +193,9 @@ def _compose(run: List[WireOp]) -> List[WireOp]:
                  mine.append((lo, hi))
      if all(len(cover) == 1 for cover in groups) and len(groups) == len(run):
          stackable = sum(_single(sp) for sp in spans)
@@ -38,16 +36,17 @@ index 8badb53..f4c9f50 100644
      first = run[0]
  
      def op(kind: str, positions: Positions, value=None, scale: float = 1.0) -> WireOp:
-@@ -235,7 +237,7 @@ def _compose(run: List[WireOp]) -> List[WireOp]:
-                 scales.append(op("scale", positions, scale=a))
-             if b is not None:
-                 adds.append(op("add", positions, b))
--    out = [*scales, *_stack(sets, op), *_stack(adds, op)]
-+    out = [*scales, *_stack(_join(sets, op), op), *_stack(_join(adds, op), op)]
+@@ -249,7 +251,8 @@ def _compose(run: List[WireOp]) -> List[WireOp]:
+                 out_of["add"].append(op("add", positions, b))
+             if p is not None:
+                 out_of["put"].append(op("put", positions, p))
+-    out = [*out_of["scale"], *(o for kind in ("mul", "set", "add", "put") for o in _stack(out_of[kind], op))]
++    out = [*out_of["scale"], *(o for kind in ("mul", "set", "add", "put")
++                               for o in _stack(_join(out_of[kind], op), op))]
      # Records that overlap only in part can come out as more steps than they
      # were (one group of tokens a combination): then they stay as written.
      return out if len(out) < len(run) else run
-@@ -245,6 +247,33 @@ def _single(spans: Spans) -> bool:
+@@ -272,6 +275,33 @@ def _single(spans: Spans) -> bool:
      return len(spans) == 1 and spans[0][1] - spans[0][0] == 1
  
  

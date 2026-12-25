@@ -20,7 +20,7 @@ before anything runs.
    (`torch_only`, `on_torch`, `computed_limit`), `_Coverage`, `Plan`,
    `plan()`, `_Planner` (`state`, `close`: how the planner finds states it was
    not asked for), `_stages`, `_mark_differentiable`, `_ride_along`,
-   `_check_computed`, `capture_key` / `capture_name`, `_add_capture`,
+   `_check_computed`, `capture_keys` / `capture_name`, `_add_capture`,
    `_check_patch`.
 3. `tests/test_compile.py`: each test is one rule of the plan.
 

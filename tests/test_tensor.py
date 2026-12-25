@@ -26,20 +26,6 @@ def p(fm):
     return fm.prompt("The Eiffel Tower is in the city of")
 
 
-@pytest.fixture()
-def calls(fm):
-    """Backend calls made during the test."""
-    made, real = [], fm.executor.forward.execute
-
-    def counting(reqs, **kw):
-        made.append(len(reqs))
-        return real(reqs, **kw)
-
-    fm.executor.forward.execute = counting
-    yield made
-    fm.executor.forward.execute = real
-
-
 def ops(prompt):
     return [x.op for x in prompt._ir_prompt.patches]
 
@@ -75,7 +61,7 @@ def test_an_address_has_no_value_until_its_module_is_bound(fm, p):
             with pytest.raises(TypeError, match="names no module"):
                 use(address)
         assert address == address and address != p[5] and bool(address) and hash(address)
-    with pytest.raises(AttributeError, match="tokens and a layer"):
+    with pytest.raises(AttributeError, match="name these first"):
         p.resid_post
     with pytest.raises(witt.SiteError):
         p[3].resid_post                                             # a layer first
@@ -168,7 +154,8 @@ def test_every_torch_operation_gives_what_it_gives_on_the_numbers(fm, p):
     for name, f in cases.items():
         got, want = f(h), f(x)
         assert torch.allclose(torch.as_tensor(got).float().cpu(), want.float(), atol=1e-4, rtol=1e-4), name
-    assert isinstance(h[1:3, ::2], witt.ActivationRef) and type(h[h > 0]) is torch.Tensor   # computed at once
+    assert isinstance(h[1:3, ::2], witt.ActivationRef) and h[h > 0]._value is not None      # computed at once
+    assert type(h.nonzero()) is type((h + 1)[h > 0]) is torch.Tensor
     assert (h == 3).dtype == torch.bool                             # elementwise, as in torch
 
 
@@ -238,9 +225,9 @@ def test_any_in_place_method_is_an_edit_of_the_current_value(fm, p):
     before = p[:, l].resid_post.cpu().clone()
     h = p[:, l].resid_post
     h.clamp_(min=-0.05, max=0.05)                                   # x' = f(x): a set reading x
-    h[h > 0.04] = 0.0                                               # a computed index
-    h.mul_(torch.full((before.shape[-1],), 2.0))                    # by a tensor, not a number
-    assert ops(p) == ["set", "set", "set"]
+    h[h > 0.04] = 0.0                                               # a computed index: some of the features
+    h.mul_(torch.full((before.shape[-1],), 2.0))                    # by a tensor: a factor for every feature
+    assert ops(p) == ["set", "put", "mul"]
     want = before.clamp(-0.05, 0.05)
     want[want > 0.04] = 0.0
     assert torch.allclose(h.cpu(), want * 2, atol=1e-5)
@@ -273,7 +260,7 @@ def test_positions_a_generation_will_produce_can_only_be_edited(fm, p):
     gen.project_out_(torch.randn(d))
     p[witt.GEN][l].resid_post = torch.zeros(d)
     assert ops(p) == ["add", "scale", "scale", "project_out", "set"]
-    with pytest.raises(witt.CompileError, match="through the generation"):
+    with pytest.raises(witt.CompileError, match="read them in the generation"):
         gen.norm()
     with pytest.raises(TypeError, match="activation's own value"):
         gen.clamp_(max=1.0)
@@ -284,7 +271,17 @@ def test_positions_a_generation_will_produce_can_only_be_edited(fm, p):
 
 # -- reductions where the activation lives ------------------------------------------------
 
-def test_reductions_run_on_the_device_and_agree_with_torch(fm, p):
+def brought(fm, lazy):
+    """A value, and the reductions its run brought back instead of whole vectors.
+    Nothing is kept from before, and no vector is small enough to be brought whole."""
+    fm.executor.store.clear()
+    got = witt.compute(lazy)
+    fetched = [k for key in fm.last.executed for k in fm.last.plan.states[key].fetch]
+    return got, [k.transform.describe() if k.transform else "whole" for k in fetched]
+
+
+def test_reductions_run_on_the_device_and_agree_with_torch(fm, p, monkeypatch):
+    monkeypatch.setattr(witt.execute, "WHOLE_BYTES", 0)
     l, d = at(fm.spec, 0.5), fm.d_model
     g = torch.Generator().manual_seed(2)
     u, B = torch.randn(d, generator=g), torch.randn(3, d, generator=g)
@@ -313,11 +310,15 @@ def test_reductions_run_on_the_device_and_agree_with_torch(fm, p):
     }
     for name, (lazy, want, planned) in cases.items():
         assert isinstance(lazy, witt.ActivationRef) and lazy.shape == want.shape, name
-        got = witt.compute(lazy)
-        captures = [k[3].describe() for st in fm.last.plan.states.values() for k in st.captures if k[3]]
+        got, captures = brought(fm, lazy)
         assert captures == [planned], (name, captures)           # only the reduction left the device
         assert got.dtype == want.dtype or name in ("gather", "one entry", "index_select", "features", "topk", "max"), name
         assert torch.allclose(got.float(), want.float(), atol=2e-4, rtol=1e-4), name
+        if not planned.startswith("lens"):                       # from the vector, once that is kept: no run
+            witt.compute(h, z)
+            again = lazy.clone() if name in ("argmax",) else lazy * 1
+            assert torch.allclose(witt.compute(again).float(), want.float(), atol=2e-4, rtol=1e-4), name
+            assert fm.last.executed == [], name
     # What no rule covers is still right: computed from the whole activation.
     odd = witt.compute(h[:, ::2] @ u[::2])
     assert torch.allclose(odd, x[:, ::2] @ u[::2], atol=1e-4)
@@ -326,7 +327,8 @@ def test_reductions_run_on_the_device_and_agree_with_torch(fm, p):
     assert w.grad is not None and torch.allclose(w.grad, x.sum(0), atol=1e-3)
 
 
-def test_a_group_is_reduced_member_by_member(fm):
+def test_a_group_is_reduced_member_by_member(fm, monkeypatch):
+    monkeypatch.setattr(witt.execute, "WHOLE_BYTES", 0)
     gr = fm.prompts(["The capital of France is", "The capital of Italy is a city", "Hi"])
     u = torch.randn(fm.d_model, generator=torch.Generator().manual_seed(3))
     last = gr[:][-1][1].resid_post
@@ -338,9 +340,8 @@ def test_a_group_is_reduced_member_by_member(fm):
         "argmax": (gr[:][-1].logits.argmax(-1), logits.argmax(-1), "topk1"),
     }
     for name, (lazy, want, planned) in cases.items():
-        got = witt.compute(lazy)
-        captures = {k[3].describe() for st in fm.last.plan.states.values() for k in st.captures if k[3]}
-        assert captures == {planned} and len(fm.last.plan.states) == 3, name
+        got, captures = brought(fm, lazy)
+        assert captures == [planned] * 3 and len(fm.last.executed) == 3, name
         assert torch.allclose(got.float(), want.float(), atol=2e-4), name
     assert isinstance(last[0], witt.ActivationRef) and last[0].shape == (fm.d_model,)   # a member: its own place
     assert torch.allclose((last * 2).cpu(), x * 2, atol=1e-5)                    # any other op: on the stack
@@ -513,7 +514,7 @@ def test_scaling_by_a_zero_dim_tensor_is_the_native_scale(fm, p, calls):
     x /= torch.tensor(4)
     assert ops(p) == ["scale"] * 3 and calls == []                  # no read of the activation
     x *= torch.tensor(2.0, requires_grad=True)                      # a parameter: read when the model runs
-    assert ops(p)[-1] == "set"
+    assert ops(p)[-1] == "mul" and calls == []
 
 
 def test_a_group_has_its_members_logprobs(fm):
@@ -555,38 +556,23 @@ def test_a_list_of_tokens_or_layers_still_names_the_place(fm):
     assert x[[1, 1]].depth is None                                  # a token twice: no place, a value
 
 
-#: Values assigned to x = p[:, 2].resid_post: each gives torch's numbers, and a·x + b
-#: of the place as it is now is assigned as the edits x *= a; x += b.
-ASSIGNED = {
-    "x * 2": ["scale"], "2 * x": ["scale"], "x / 4": ["scale"], "-x": ["scale"],
-    "0.5 * x + v": ["scale", "add"], "v + x * 3": ["scale", "add"], "x - v": ["add"],
-    "v - x": ["scale", "add"], "2 - x": ["scale", "add"], "x.clone() * 3": ["scale"],
-    "torch.add(x, v)": ["add"], "x.detach().float() - 1": ["add"],
-    "(x + v) * 2": ["set"], "x * x": ["set"], "x / x.norm()": ["set"],
-}
-
-
-@pytest.mark.parametrize("expr", list(ASSIGNED))
-def test_an_assignment_gives_torchs_numbers_and_a_x_plus_b_is_native(fm, expr):
+@pytest.mark.parametrize("expr", [
+    "x * 2", "x / 4", "-x", "0.5 * x + v", "x - v", "v - x", "x.clone() * 3", "torch.add(x, v)",
+    "x.detach().float() - 1", "(x + v) * 2", "x * x", "x / x.norm()", "x", "x.clone()"])
+def test_an_assignment_gives_torchs_numbers(fm, expr):
+    """The numbers the right side has at that line, whatever it is made of: read by one
+    run, set in the next. (Over several layers, and when a lower one changes later:
+    tests/test_meaning.py.)"""
     p = fm.prompt("The Eiffel Tower is in the city of")
     v = torch.randn(fm.d_model, generator=torch.Generator().manual_seed(3))
     y = p[:, 2].resid_post.cpu().clone()
-    p[:, 2].resid_post = eval(expr, {"torch": torch, "x": p[:, 2].resid_post, "v": v})
+    q = fm.prompt(p.token_ids)
+    q[:, 2].resid_post = eval(expr, {"torch": torch, "x": q[:, 2].resid_post, "v": v})
     y[...] = eval(expr, {"torch": torch, "x": y.clone(), "v": v})
-    assert ops(p) == ASSIGNED[expr]
-    assert torch.allclose(p[:, 2].resid_post.cpu(), y, atol=1e-5)
-    assert len(fm.last.plan.stages) == (2 if ASSIGNED[expr] == ["set"] else 1)   # no run to read x first
-
-
-def test_an_assigned_a_x_plus_b_reaches_the_positions_a_generation_produces(fm, p):
-    """x = 0.5 * x + v over every position, generated ones too, as x *= 0.5; x += v."""
-    l, v = at(fm.spec, 0.5), torch.randn(fm.d_model, generator=torch.Generator().manual_seed(4))
-    q = p.clone()
-    p[witt.ALL][l].resid_post = 0.5 * p[witt.ALL][l].resid_post + v
-    q[witt.ALL][l].resid_post *= 0.5
-    q[witt.ALL][l].resid_post += v
-    assert ops(p) == ops(q) == ["scale", "add"]
-    assert p.generate(4).token_ids == q.generate(4).token_ids
+    assert ops(q) == ["set"]
+    assert torch.allclose(q[:, 3].resid_pre.cpu(), y, atol=1e-5)
+    q[-1].logits.cpu()
+    assert len(fm.last.plan.stages) == 2
 
 
 def test_a_value_of_an_earlier_version_is_set_not_rescaled(fm, p):
@@ -604,7 +590,7 @@ def test_a_value_of_an_earlier_version_is_set_not_rescaled(fm, p):
                                     "y = y.detach().clone().requires_grad_()"])
 def test_a_value_changed_after_it_was_made_is_assigned_as_it_is(fm, change):
     """y = x * 2, then changed (in place, once computed, made trainable): assigning y
-    gives y as it is now, never the a·x it was first made as."""
+    gives y as it is now."""
     p = fm.prompt("The Eiffel Tower is in the city of")
     v = torch.randn(fm.d_model, generator=torch.Generator().manual_seed(5))
     x = p[-1][2].resid_post
@@ -612,7 +598,7 @@ def test_a_value_changed_after_it_was_made_is_assigned_as_it_is(fm, change):
     env = {"y": x * 2, "v": v, "torch": torch}
     exec(change, env)
     p[-1][2].resid_post = env["y"]
-    assert ops(p) == (["scale", "add"] if change == "y += v" or change == "y.add_(v)" else ["set"])
+    assert ops(p) == ["set"]
     assert torch.allclose(p[-1][2].resid_post.detach().cpu(), want, atol=1e-5)
 
 
@@ -687,7 +673,7 @@ def test_mistakes_fail_at_the_line_that_makes_them(fm, p):
         p[3][2] + 1
     with pytest.raises(TypeError, match="names no module"):
         torch.stack([p[3][2]])
-    with pytest.raises(AttributeError, match="tokens and a layer"):
+    with pytest.raises(AttributeError, match="name these first"):
         p.resid_post
-    with pytest.raises(TypeError, match="not str"):
+    with pytest.raises(TypeError, match="'abc' is text"):
         p[3][2].resid_post = "abc"

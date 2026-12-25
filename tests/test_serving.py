@@ -225,6 +225,13 @@ def test_edits_match_oracle(eng, oracle, tokenizer):
                value=torch.zeros(spec.head_dim), cols=(spec.head_dim, 2 * spec.head_dim)),
         WireOp(at(spec, 0.45), "mlp_out", Positions.list([P - 1]), "scale", scale=0.0),
     ]
+    some = torch.rand(spec.hidden_size, generator=g) > 0.2             # a put: numbers at a fifth of the features
+    ops += [WireOp(at(spec, 0.2), "resid_post", Positions.range(1, P), "mul",
+                   value=0.5 + torch.rand(spec.hidden_size, generator=g)),
+            WireOp(at(spec, 0.4), "resid_post", Positions.range(0, P), "put",
+                   value=torch.randn(spec.hidden_size, generator=g).masked_fill(some, float("nan"))),
+            WireOp(at(spec, 0.5), "mlp_out", Positions.list([1, 3]), "put",
+                   value=torch.randn(2, spec.hidden_size, generator=g).masked_fill(some, float("nan")))]
     sae = random_sae(spec.hidden_size, g)
     ops += [WireOp(at(spec, 0.55), "resid_mid", Positions.range(1, P), "feature_set",
                    value=sae.editor([1, 5, 9], 4.0)),
@@ -244,47 +251,55 @@ def test_edits_match_oracle(eng, oracle, tokenizer):
     agreed_tokens(a.output_ids, oracle, ids, prog, b.output_ids, eng)
 
 
-def test_decode_steering_matches_oracle(eng, oracle, tokenizer):
+@pytest.mark.parametrize("kind", ["add", "mul", "put"])
+def test_decode_steering_matches_oracle(eng, oracle, tokenizer, kind):
     ids, spec = encode(tokenizer, "I think the weather today is"), eng.spec
-    v = torch.randn(spec.hidden_size, generator=torch.Generator().manual_seed(1)) * 20
-    steer = [WireOp(at(spec, 0.35), "resid_post", Positions.range(len(ids), None), "add", value=v)]
+    g = torch.Generator().manual_seed(1)
+    v = torch.randn(spec.hidden_size, generator=g) * 20
+    if kind == "mul":
+        v = v.abs() / 10
+    elif kind == "put":                                       # numbers at half of the features
+        v = v.masked_fill(torch.rand(spec.hidden_size, generator=g) > 0.5, float("nan"))
+    steer = [WireOp(at(spec, 0.35), "resid_post", Positions.range(len(ids), None), kind, value=v)]
     prog = WireProgram(ops=steer + natural_pins(oracle, ids, WireProgram(ops=steer), n=8),
                        reads=[WireRead("r", at(spec, 0.5), "resid_post", Positions.range(0, None))])
     a, b = run(eng, ids, prog, n=8), run(oracle, ids, prog, n=8)
-    clean = run(eng, ids, None, n=8)
-    assert a.output_ids != clean.output_ids                    # steering is live during decode
     assert a.result.positions("r").tolist() == list(range(len(ids) + 7))
+    steered = a.result["r"][len(ids):].float()                 # live at every token decoded (whatever it says:
+    clean = run(eng, ids, WireProgram(reads=prog.reads), n=8).result["r"][len(ids):].float()     # tiny models repeat)
+    assert float(((steered - clean).norm(dim=-1) / clean.norm(dim=-1)).min()) > 0.1
     n = agreed_tokens(a.output_ids, oracle, ids, prog, b.output_ids, eng)
     assert n >= 3, "too few agreeing tokens to compare decode-time steering"
     close("steered resid_post", a.result["r"][:len(ids) + n], b.result["r"][:len(ids) + n])
 
 
-def test_instrumented_decode_bypasses_cuda_graphs(eng, tokenizer):
+def test_every_step_with_work_is_counted(eng, tokenizer):
+    """In a decode graph of its own, or eager until there is one (test_engine_graphs.py)."""
     ids = encode(tokenizer, "Count: one, two, three,")
     prog = WireProgram(reads=[WireRead("r", at(eng.spec, 0.3), "resid_post", Positions.range(0, None))])
     res = run(eng, ids, prog, n=8)
     decode_forwards = 7                                        # 8 tokens -> 7 decode steps feed tokens back
-    if GRAPHS_ON:
-        assert res.meta["eager_forwards"] >= decode_forwards
-    else:
-        assert res.meta["eager_forwards"] == 0
+    counted = res.meta["eager_forwards"] + res.meta["graph_forwards"]
+    assert counted >= decode_forwards if GRAPHS_ON else counted == 0
     assert res.result.positions("r").tolist() == list(range(len(ids) + 7))
 
 
-def test_clean_neighbor_is_bitwise_unaffected(eng, tokenizer):
+def test_clean_neighbor_is_bitwise_unaffected(eng, oracle, tokenizer):
     """Edits to one request must not leak into another request's rows.
 
     Bitwise, when the engine batches the two runs alike. vLLM's engine core
     takes requests as they arrive, so from one call to the next the two may
     share a forward or not, and bf16 rounding then differs (seen on
     DeepSeek-V2, one run in three): there the rows must agree to rounding,
-    which a leak of B's edits (+9 on every element) is far from."""
+    which a leak of B's edits (+9 on every element) is far from. A mixture of
+    experts keeps its experts at A's tokens, which could change with the rounding."""
     a_ids = encode(tokenizer, PROMPT)
     b_ids = encode(tokenizer, "Paris is the capital of a country called")
     spec = eng.spec
     last = spec.n_layers - 1
     layers = sorted({0, at(spec, 0.4), at(spec, 0.8), last})
-    reads_a = WireProgram(reads=everywhere(spec, Positions.range(0, len(a_ids)), layers=layers))
+    reads_a = WireProgram(ops=natural_pins(oracle, a_ids, WireProgram(), n=6),
+                          reads=everywhere(spec, Positions.range(0, len(a_ids)), layers=layers))
     reads_b = WireProgram(reads=[WireRead("r", 0, "embed", Positions.list([0]))])
     edits_b = WireProgram(ops=[WireOp(l, m, Positions.range(0, None), "add", value=torch.ones(spec.feature_dim(m)) * 9)
                                for l in range(spec.n_layers)
@@ -306,13 +321,16 @@ def test_clean_neighbor_is_bitwise_unaffected(eng, tokenizer):
         assert SERVING == "vllm" and diff <= 0.05 * (1 + float(b.abs().max())), (name, diff)
 
 
-def test_a_run_that_only_reads_ends_after_the_deepest_layer_it_needs(eng, tokenizer):
+def test_a_run_that_only_reads_ends_after_the_deepest_layer_it_needs(eng, oracle, tokenizer):
     """The same vectors, bit for bit, as from the whole model, which one
     generated token asks for. Both alone and in a batch with requests that
-    generate, whose tokens stay what they were."""
+    generate, whose tokens stay what they were (a mixture of experts keeps its
+    experts: vLLM alone, too, takes others in another batch, and says other words)."""
     ids, spec = encode(tokenizer, PROMPT), eng.spec
     l, last = at(spec, 0.3), spec.n_layers - 1
-    program = WireProgram(ops=[WireOp(0, "resid_post", Positions.list([1]), "scale", scale=2.0)],
+    ops = [WireOp(0, "resid_post", Positions.list([1]), "scale", scale=2.0)]
+    pins = [op for op in natural_pins(oracle, ids, WireProgram(ops=ops)) if op.layer <= l]     # batched or alone
+    program = WireProgram(ops=ops + pins,
                           reads=[WireRead(m, l, m, Positions.range(0, len(ids)))
                                  for m in LAYER_MODULES if spec.missing(l, m) is None])
     short, whole = run(eng, ids, program), run(eng, ids, program, n=1)
@@ -322,9 +340,11 @@ def test_a_run_that_only_reads_ends_after_the_deepest_layer_it_needs(eng, tokeni
         assert torch.equal(short.result[name], whole.result[name]), name
     end = WireProgram(reads=[WireRead("h", last, "final_norm", Positions.list([2]))])
     assert run(eng, ids, end).meta["short_forwards"] == 0         # it needs every layer
-    plain = run(eng, ids, n=6).output_ids
-    mixed = eng.execute([BackendRequest(ids, program), BackendRequest(ids, WireProgram(), max_new_tokens=6),
-                         BackendRequest(ids, end, max_new_tokens=6), BackendRequest(ids, program)])
+    kept = natural_pins(oracle, ids, WireProgram(), n=6)
+    plain = run(eng, ids, WireProgram(ops=kept), n=6).output_ids
+    mixed = eng.execute([BackendRequest(ids, program), BackendRequest(ids, WireProgram(ops=kept), max_new_tokens=6),
+                         BackendRequest(ids, WireProgram(ops=kept, reads=end.reads), max_new_tokens=6),
+                         BackendRequest(ids, program)])
     assert mixed[1].output_ids == plain == mixed[2].output_ids
     for res in (mixed[0], mixed[3]):
         for name in short.result.reads:
@@ -388,15 +408,11 @@ def test_prefix_cache_never_serves_or_stores_patched_state(eng, tokenizer):
 
 
 def test_large_capture_returns_through_the_store(eng, tokenizer):
-    from witt.backends.serving.runtime import INLINE_LIMIT_BYTES
-    spec = eng.spec
-    n = max(300, 2 * INLINE_LIMIT_BYTES // (spec.n_layers * spec.hidden_size * 2))
-    ids = encode(tokenizer, " ".join(["token"] * n))
+    ids = encode(tokenizer, " ".join(["token"] * 300))
     prog = WireProgram(reads=[WireRead(f"r{l}", l, "resid_post", Positions.range(0, len(ids)))
                               for l in range(eng.spec.n_layers)])
     res = run(eng, ids, prog)
-    assert res.meta.get("path"), "expected the result to travel through the store"
-    assert not Path(res.meta["path"]).exists()                 # consumed and removed
+    assert not Path(res.meta["path"]).exists()                 # taken, and removed
     assert tuple(res.result[f"r{eng.spec.n_layers - 1}"].shape) == (len(ids), eng.spec.hidden_size)
 
 

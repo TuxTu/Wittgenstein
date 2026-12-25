@@ -12,8 +12,9 @@ import torch
 import transformers
 from torch import nn
 
+from conftest import taken
 from witt.backends.serving.runtime import Runtime
-from witt.backends.serving.store import ENV_STORE, Store, bundle_rid, from_inline, new_bundle
+from witt.backends.serving.store import ENV_STORE, Store, bundle_rid, new_bundle
 from witt.core import arch
 from witt.wire import Positions, WireOp, WireProgram, WireRead
 
@@ -144,11 +145,8 @@ def run(runner, store, rt, requests):
         runner.model.model(torch.cat([ids for ids, _ in requests]))
     rt.ctx = None
     rt.end_forward(ctx)
-    out = {}
-    for mf in rt.finish_many([(w, len(ids)) for w, (ids, _) in zip(wids, requests)]):
-        assert mf["error"] is None, mf["error"]
-        out[mf["rid"]] = {k: from_inline(d) for k, (_, d) in mf["reads"].items()}
-    return [out[w] for w in wids]
+    out = taken(rt.finish_many([(w, len(ids)) for w, (ids, _) in zip(wids, requests)]))
+    return [{k: rows for k, (_, rows) in out[w].items()} for w in wids]
 
 
 SITES = ["embed.0"] + [f"{m}.{l}" for l in range(L)
@@ -270,8 +268,7 @@ def test_the_device_plan_is_reused_from_one_decode_step_to_the_next(setup):
         rt.ctx = None
         rt.end_forward(ctx)
     assert (rt.plan_builds, rt.plan_hits) == (1, 3)
-    (mf,) = rt.finish_many([(wid, P + 4)])
-    assert mf["error"] is None and mf["reads"]["h"]
+    assert taken(rt.finish_many([(wid, P + 4)]))[wid]["h"][1].shape == (4, D)
 
 
 def test_a_forward_whose_planning_fails_fails_its_requests(setup, monkeypatch):
@@ -345,7 +342,8 @@ def test_a_forward_is_as_deep_as_its_deepest_request(setup, ran):
 def test_what_a_forward_stops_after_is_each_requests_whole_program(setup):
     """A prefill in chunks: a chunk nothing is read in still computes the layers
     a later chunk's reads attend through. An ordinary request, a program that
-    could not be loaded, or tensor parallelism: the whole model."""
+    could not be loaded, or tensor parallelism: the whole model, which with
+    nothing to read in this chunk is the engine's own forward."""
     m, runner, store = setup
     rt, bundle = FusedRuntime(), new_bundle()
     wid, other = bundle_rid(bundle, 0), bundle_rid(bundle, 1)
@@ -353,11 +351,12 @@ def test_what_a_forward_stops_after_is_each_requests_whole_program(setup):
     store.put_bundle(bundle, {wid: read, other: read})
     rt.attach(runner)
     assert [rt.begin_forward([wid], [(0, p, 4)]).stop_after for p in (0, 4)] == [1, 1]
-    assert rt.begin_forward([wid, None], [(0, 0, 4), (4, 0, 2)]).stop_after is None
-    assert rt.begin_forward([wid, "witt-lost.0"], [(0, 0, 4), (4, 0, 2)]).stop_after is None
+    assert rt.begin_forward([wid, None], [(0, 0, 4), (4, 0, 2)]) is None
+    assert rt.begin_forward([wid, None], [(0, 4, 4), (4, 0, 2)]).stop_after is None
+    assert rt.begin_forward([wid, "witt-lost.0"], [(0, 4, 4), (4, 0, 2)]).stop_after is None
     rt.tp_size = 2
-    assert rt.begin_forward([wid], [(0, 0, 4)]).stop_after is None
-    assert rt.states[wid].forwards == 5 and rt.states[wid].short_forwards == 2
+    assert rt.begin_forward([wid], [(0, 4, 4)]).stop_after is None
+    assert rt.states[wid].forwards == 6 and rt.states[wid].short_forwards == 2
 
 
 def test_removing_the_runtime_gives_the_layers_back(setup):

@@ -17,8 +17,6 @@ witt_python -c "import witt; print('witt from', witt.__file__)"
 echo "##### engine overhead (plain vs instrumented requests)"
 witt_python "$WITT_CODE/scripts/bench_engine.py" "$model" 2>&1 | grep -E "requests x"
 echo "##### engine=$WITT_SERVING"; run --engine "$WITT_SERVING"
-if [ "$WITT_SERVING" = sglang ]; then
-    echo "##### engine=sglang, resid_post graph-resident"
-    run --engine sglang --graph-sites '{"resid_post": "all"}' --only steer_decode rl_step
-fi
+echo "##### engine=$WITT_SERVING, every step with work outside the compiled graphs"
+WITT_GRAPH_AFTER=never run --engine "$WITT_SERVING" --only steer_decode rl_step
 echo "##### engine=torch"; run --engine torch

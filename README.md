@@ -45,8 +45,12 @@ activations in Python ([docs/cli.md](docs/cli.md)). Linux, macOS and Windows.
 `--tui` gives the same session an input box, a command menu and a running
 indicator, in Node.js.
 
-**Read first:** [docs/guide.md](docs/guide.md) (the user guide). Worked examples,
-one per research workflow, run on any supported model:
+**Read first:** [docs/first-steps.md](docs/first-steps.md) if you know a little Python
+and nothing of language models: nine short sections, from the first line to a changed
+answer. [docs/manual.md](docs/manual.md), the manual: how to use it, step by
+step and with the real output of every example, and how it works inside.
+[docs/guide.md](docs/guide.md) is the reference: the same interface, compact and
+complete. Worked examples, one per research workflow, run on any supported model:
 [examples/circuits.py](examples/circuits.py) (patching, head attribution, path
 patching, attention patterns, knockout),
 [examples/latent_rl.py](examples/latent_rl.py) (REINFORCE on a low-rank
@@ -56,10 +60,13 @@ intervention), [examples/latent_reasoning.py](examples/latent_reasoning.py)
 
 | document | contents |
 |---|---|
-| [docs/guide.md](docs/guide.md) | addressing, activations as tensors, edits, generation, gradients, groups, chats, methods |
+| [docs/first-steps.md](docs/first-steps.md) | the first hour, for someone who knows a little Python; its examples run and are checked |
+| [docs/manual.md](docs/manual.md) | the manual: using it, how it works inside, every name; its examples run and are checked |
+| [docs/guide.md](docs/guide.md) | the reference: addressing, activations as tensors, edits, generation, gradients, groups, chats, methods |
 | [docs/framework-design.md](docs/framework-design.md) | the design: goals, layers, decisions, roadmap |
 | [docs/compile-interface.md](docs/compile-interface.md) | IR → plan → wire program; the semantics every backend implements |
-| [docs/sglang-integration.md](docs/sglang-integration.md) | the SGLang plugin: hooks, architectures, data plane, CUDA graphs, performance |
+| [docs/performance.md](docs/performance.md) | what witt costs: the same runs by the engine alone and through witt |
+| [docs/sglang-integration.md](docs/sglang-integration.md) | the SGLang plugin: hooks, architectures, data plane, CUDA graphs |
 | [docs/vllm-integration.md](docs/vllm-integration.md) | the vLLM worker extension: wrapped runner, sites, lifecycle, limits |
 | [docs/frontend-design-record.md](docs/frontend-design-record.md) | the frontend decisions this builds on |
 | [tutorial/README.md](tutorial/README.md) | the codebase as a course: fourteen assignments, one layer each, with checks |
@@ -154,6 +161,7 @@ sbatch -q devel --gpus=1 scripts/test.sbatch                       # Qwen3-0.6B 
 WITT_MODELS="models/tiny/qwen3 Qwen/Qwen3-0.6B" sbatch -q devel --gpus=1 scripts/test_matrix.sbatch
 sbatch --gpus=2 scripts/test_tp.sbatch                             # tensor parallelism
 sbatch -q devel --gpus=1 scripts/bench.sbatch                      # workload benchmarks
+sbatch -q devel --gpus=1 scripts/bench_bare.sbatch Qwen/Qwen3-0.6B # the engine alone, and through witt
 ```
 
 Jobs are charged to your default Slurm account; `SBATCH_ACCOUNT=...` names another.
@@ -177,8 +185,10 @@ torch.compile) and the prefix cache off.
   require grad.
 * **Generation** with reads and edits at generated positions, top-p / top-k
   sampling, to a fixed length or up to an end token (`stop`), all at once or a
-  token at a time (`p.step()`), CUDA-graph-resident steering, and continuous
-  thoughts (the model's own states fed back as inputs, `latent=k`).
+  token at a time (`p.step()`), and continuous thoughts (the model's own states fed
+  back as inputs, `latent=k`). On a serving engine a step without edits or reads is
+  the engine's own; one with them runs in a CUDA graph that holds them, recorded
+  while it serves.
 * **Conversations:** a chat goes on message by message; the tokens of every
   message and of the reasoning behind an answer are spans; edits stay on their
   tokens, and what was computed of them is kept.
@@ -198,7 +208,7 @@ torch.compile) and the prefix cache off.
 ## Status
 
 * **Engines:** SGLang 0.5.22 and vLLM 0.32.0 (single GPU and tensor parallel;
-  CUDA-graph-resident steering on both), transformers 5.19 (one GPU, several
+  edits and reads in decode graphs on both), transformers 5.19 (one GPU, several
   GPUs, or CPU). On an Apple GPU the PyTorch engine has not been run yet: that
   every operation it uses exists there is checked against PyTorch's own list
   (`tests/test_apple.py`).

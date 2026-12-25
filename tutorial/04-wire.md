@@ -18,8 +18,9 @@ position arithmetic every backend's hot path uses.
    rules every backend implements.
 2. `witt/wire.py`: `Positions` (range, list, open-ended; `segments` and
    `window`: the *only* way a backend maps a program onto a forward pass),
-   `computed_limit`, `keep_latest`, `ranges_index`, `WireOp`, `WireRead`,
-   `WireProgram` (`to_bytes`), `WireResult`, `validate`.
+   `computed_limit`, `keep_latest`, `ranges_index`, `WireOp`, `WireRead` (of
+   one layer or several), `WireProgram` (`to_bytes`; `by_layer` and `together`,
+   for a backend that reads one layer at a time), `WireResult`, `validate`.
 3. `witt/packing.py`: why not pickle? (who would unpickle what, and where?)
 4. `witt/compile.py`, from `LATENT_READ` down: `lower`, `lower_ops`,
    `lower_reads`, `_latent`, `_lower_patch`, `_split`, `_orthonormal`, and
@@ -30,7 +31,7 @@ position arithmetic every backend's hot path uses.
    groups, `a·x + b`), `_stack`; `decided` is A07's.
 6. The checks: `tests/tutorial/test_a04_wire.py`; in `tests/test_runtime_cpu.py`,
    `test_segments_match_brute_force`, `test_ranges_index_concatenates_ranges` and
-   `test_assemble_keeps_latest_capture_of_a_recomputed_position` (which uses
+   `test_a_position_computed_again_keeps_its_latest_row` (which uses
    `keep_latest`); the `lower` and wire tests in `tests/test_compile.py`.
 
 ## Try it

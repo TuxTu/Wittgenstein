@@ -7,11 +7,13 @@
 Runs three requests through the backend directly (as tests/test_serving.py
 does) and prints each one's manifest (``res.meta``): how many forwards it took
 part in, how many ran eagerly and how many inside CUDA graphs, and the
-runtime's plan cache (``runtime_totals``: counts since the engine started,
-shared by every request). Then the same with ``graph_sites``, where a
-decode-time add stays inside the graphs.
+runtime's totals (``runtime_totals``: counts since the engine started, shared
+by every request: plans built and reused, graphs recorded and used). The first
+steps of a kind run eagerly; when it keeps coming, a graph with it is recorded
+and the rest replay that (``serving/graph.py``). ``WITT_GRAPH_AFTER=never`` in
+the environment: never.
 
-    witt_python scripts/trace_request.py [model] [--graph]
+    witt_python scripts/trace_request.py [model]
 """
 import json
 import logging
@@ -33,25 +35,23 @@ def show(label: str, res) -> None:
 
 def main() -> None:
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    graph = "--graph" in sys.argv
     model = args[0] if args else "models/tiny/qwen3"
     engine = os.environ.get("WITT_SERVING", "sglang")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     logging.getLogger("witt").setLevel("DEBUG")
     Serving = serving_engine(engine)
     engine_args = {Serving.MEMORY_ARG: 0.4, **({"log_level": "info"} if engine == "sglang" else {})}
-    m = witt.load(model, engine=engine, engine_args=engine_args,
-                  graph_sites={"resid_post": "all"} if graph else None)
+    m = witt.load(model, engine=engine, engine_args=engine_args)
     ids = m.prompt("The Eiffel Tower is in the city of").token_ids
     P, l = len(ids), m.n_layers // 2
     v = torch.randn(m.d_model, generator=torch.Generator().manual_seed(0))
     read = [WireRead("h", l, "resid_post", Positions.range(0, None))]
     add = WireProgram(ops=[WireOp(l, "resid_post", Positions.range(P, None), "add", value=v)], reads=read)
     put = WireProgram(ops=[WireOp(l, "resid_post", Positions.range(P, None), "set", value=v)], reads=read)
-    where = f"resid_post[{l}]" + (" (graph-resident)" if graph else "")
+    where = f"resid_post[{l}]"
     for label, program in ((f"add at {where}, read it, 8 new tokens", add),
                            (f"set at {where}, read it", put),
-                           ("the add again: the device plan comes from the cache", add)):
+                           ("the add again: in the graph from its first new token on", add)):
         show(f"{engine}: {label}", m.engine.execute([BackendRequest(ids, program, max_new_tokens=8)])[0])
     m.engine.close()
 

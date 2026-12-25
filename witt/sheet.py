@@ -61,13 +61,13 @@ import functools
 import itertools
 from bisect import bisect_right
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
 from .compile import CaptureKey, StateKey, token_positions
 from .core.sites import TORCH_ONLY_MODULES, ModelSpec, canonical
-from .ir import Patch, Prompt, Sel, fmt, resolve_layers
+from .ir import Patch, Prompt, Sel, Slice, fmt, resolve_layers
 from .store import Label, Store, _empty, _items, _positions
 from .wire import FAR, Positions
 
@@ -82,7 +82,8 @@ _numbers = itertools.count(1)
 @dataclass(frozen=True)
 class Record:
     """One edit as it was written: which of its prompt's edits it is (the
-    first is 1: the version it made), what it does, and where."""
+    first is 1: the version it made), what it does, and where. ``said``: the
+    text its tokens are."""
 
     number: int
     op: str
@@ -91,25 +92,27 @@ class Record:
     module: str
     cols: Cols = None
     prompt: str = ""
+    said: str = ""
 
     def __repr__(self) -> str:
-        where = f"{self.prompt}[{fmt(self.tokens)}][{fmt(self.layers)}].{self.module}"
+        t = self.tokens
+        token = t.start if isinstance(t, Slice) and t.stop == t.start + 1 else fmt(t)        # as p["France"] is
+        where = f"{self.prompt}[{token}][{fmt(self.layers)}].{self.module}"
         if self.cols is not None:
-            where += f"[..., {self.cols[0]}:{self.cols[1]}]"
-        return f"<edit {self.number}: {self.op} {where}>"
+            a, b = self.cols
+            where += f"[..., {a if b == a + 1 else f'{a}:{b}'}]"
+        return f"<edit {self.number}: {self.op} {where}{': ' + self.said if self.said else ''}>"
 
 
 class Sheet:
     """The table of one prompt: its records, and where each unit is filed."""
 
-    __slots__ = ("prompt", "number", "unedited", "runs", "_corners", "_filed")
+    __slots__ = ("prompt", "number", "runs", "_corners", "_filed")
 
     def __init__(self, prompt: Prompt):
         self.prompt = prompt
         #: the prompt's number in the store: its tables are its own
         self.number = next(_numbers)
-        #: the index of a unit no edit reaches: time 0
-        self.unedited = (self.number, 0)
         #: (version, generation id) -> the number of what that generation produced
         self.runs: Dict[Tuple[int, str], int] = {}
         self._corners: List[Tuple[int, int]] = []        # of each record, as they are needed
@@ -121,15 +124,18 @@ class Sheet:
         """Every edit of the prompt, as written, in order."""
         return self.prompt.patches
 
-    def describe(self, numbers: Optional[List[int]] = None, version: Optional[int] = None) -> Tuple[Record, ...]:
-        """Records as they were written (all of the first ``version``, or those numbered)."""
+    def describe(self, numbers: Optional[List[int]] = None, version: Optional[int] = None,
+                 said: Callable[[Sel], str] = lambda tokens: "") -> Tuple[Record, ...]:
+        """Records as they were written (all of the first ``version``, or those
+        numbered). ``said``: the text of tokens."""
         patches = self.prompt.patches
         if numbers is None:
             numbers = range(len(patches) if version is None else version)
         out = []
         for i in numbers:
             r = patches[i].region
-            out.append(Record(i + 1, patches[i].op, r.tokens, r.layers, r.module, r.cols, self.prompt.id))
+            out.append(Record(i + 1, patches[i].op, r.tokens, r.layers, r.module, r.cols, self.prompt.id,
+                              said(r.tokens)))
         return tuple(out)
 
     def _owner_len(self, prompts: Dict[str, Prompt], patch: Patch) -> int:
@@ -333,22 +339,45 @@ class Filing:
             s.fed = fed
 
     # -- the index of a unit -------------------------------------------------------------
-    def _steps(self, prompts: Dict[str, Prompt], p: Prompt, key: StateKey, ck: CaptureKey) -> Steps:
-        """What each token of a generation's layer is filed under, as
-        ascending steps. The tokens of the prompt it started from have the
-        prompt's own index (they do not depend on what was produced); the
-        tokens it produced have the generation's sequence number. Where the
-        prompt's vectors are not the generation's (an attention pattern is as
-        wide as the run; a reduction may score the tokens produced; a replay's
-        tokens are a sample), every token has the generation's."""
-        sheet = sheet_of(p)
-        own, gen = sheet.number, sheet.sequence(key[1], key[2])
-        shared = (p.extends is None and ck.transform is None and not ck.grad
-                  and ck.module not in TORCH_ONLY_MODULES)
+    # ``keys``: what one read captures, at each of its layers.
+
+    def _filed(self, prompts: Dict[str, Prompt], p: Prompt, key: StateKey,
+               keys: Sequence[CaptureKey]) -> List[Tuple[int, int, Steps]]:
+        """What the tokens of a state's layers are filed under: ``[(first of
+        keys, the one after the last, steps)]``, consecutive layers that are
+        filed alike as one. Without edits that is all of them; an edit parts
+        the layers it reaches from the others (the rectangular rule)."""
+        sheet, version = sheet_of(p), key[1]
+        if version == 0:
+            return [(0, len(keys), self._labels(sheet, p, key, keys[0], _UNEDITED))]
+        alike: List[list] = []
+        for i, ck in enumerate(keys):
+            filed = sheet.filed(version, ck.layer, prompts, self.spec)
+            if alike and alike[-1][2] == filed:
+                alike[-1][1] = i + 1
+            else:
+                alike.append([i, i + 1, filed])
+        return [(a, b, self._labels(sheet, p, key, keys[a], filed)) for a, b, filed in alike]
+
+    @staticmethod
+    def _labels(sheet: Sheet, p: Prompt, key: StateKey, ck: CaptureKey, filed: tuple) -> Steps:
+        """A layer's versions (``Sheet.filed``) as labels. In a generation the
+        tokens of the prompt it started from have the prompt's own index (they
+        do not depend on what was produced); the tokens it produced have the
+        generation's sequence number. Where the prompt's vectors are not the
+        generation's (an attention pattern is as wide as the run; the score of
+        the next token may be of one produced; a replay's tokens are a sample),
+        every token has the generation's."""
+        own = sheet.number
+        if key[2] is None:
+            return tuple([(t, (own, time)) for t, time in filed])
+        gen = sheet.sequence(key[1], key[2])
+        shared = (p.extends is None and not ck.grad and ck.module not in TORCH_ONLY_MODULES
+                  and (ck.transform is None or not ck.transform.needs_next_token))
         P = len(p.input_ids) if shared else 0
         out: List[Tuple[int, Label]] = []
         now = 0                                          # the time in force at token P
-        for t, time in sheet.filed(key[1], ck.layer, prompts, self.spec):
+        for t, time in filed:
             if t < P:
                 out.append((t, (own, time)))
                 now = time
@@ -360,118 +389,93 @@ class Filing:
             out.append((P, (gen, now)))
         return tuple(out)
 
-    def label(self, prompts: Dict[str, Prompt], p: Prompt, key: StateKey, ck: CaptureKey,
-              lo: int, hi: int) -> Optional[Label]:
-        """The index of the tokens ``lo`` to ``hi`` of a state's layer, when
-        they have one: no edit reaching the layer, or the tokens all between
-        two edits' first tokens. That is the usual case (a sweep reads
-        one token of each variant), answered without splitting anything. None
-        when they are filed under several (``parts``)."""
-        if key[2] is not None:
-            steps = self._steps(prompts, p, key, ck)
-            i = bisect_right([t for t, _ in steps], lo) - 1
-            return steps[i][1] if i + 1 == len(steps) or steps[i + 1][0] > hi else None
-        sheet = p.sheet
-        if sheet is None:
-            sheet = sheet_of(p)
-        if key[1] == 0:
-            return sheet.unedited
-        steps = sheet.filed(key[1], ck.layer, prompts, self.spec)   # the rectangular rule
-        i, last = 0, len(steps) - 1
-        while i < last and steps[i + 1][0] <= lo:        # the step ``lo`` is in (they are few)
-            i += 1
-        if i < last and steps[i + 1][0] <= hi:
-            return None                                  # ... and ``hi`` is in a later one
-        time = steps[i][1]
-        return (sheet.number, time) if time else sheet.unedited
-
-    def parts(self, prompts: Dict[str, Prompt], p: Prompt, key: StateKey, ck: CaptureKey,
-              pos: Positions) -> List[tuple]:
-        """``pos`` (bounded) of a state's layer whose tokens are filed under
-        several labels, by where: ``[(label, positions, their places in pos or
-        None)]``. A range splits into ranges, in order; a list into lists."""
-        if key[2] is not None:
-            steps = self._steps(prompts, p, key, ck)
-        else:
-            sheet = sheet_of(p)
-            own = sheet.number
-            steps = tuple((t, (own, time))
-                          for t, time in sheet.filed(key[1], ck.layer, prompts, self.spec))
-        out = []
-        if not pos.is_explicit:
-            a, b = pos.start, pos.stop
-            for i, (t0, label) in enumerate(steps):
-                t1 = steps[i + 1][0] if i + 1 < len(steps) else FAR
-                lo, hi = max(a, t0), min(b, t1)
-                if lo < hi:
-                    out.append((label, Positions.range(lo, hi), None))
-            return out
-        starts = [t for t, _ in steps]
-        buckets: Dict[int, Tuple[List[int], List[int]]] = {}
-        for j, t in enumerate(pos.items.tolist()):
-            items, places = buckets.setdefault(bisect_right(starts, t) - 1, ([], []))
-            items.append(t)
-            places.append(j)
-        if len(buckets) == 1:
-            (i, _), = buckets.items()
-            return [(steps[i][1], pos, None)]
-        for i in sorted(buckets):
-            items, places = buckets[i]
-            out.append((steps[i][1], Positions.list(items), places))
+    # -- blank, fill, read -----------------------------------------------------------------
+    def blank(self, prompts: Dict[str, Prompt], p: Prompt, key: StateKey, keys: Sequence[CaptureKey],
+              need: Positions) -> Dict[CaptureKey, Positions]:
+        """The positions of ``need`` (bounded) whose entries are not kept, at each
+        of ``keys`` that lacks some."""
+        if need.count == 0:
+            return {}
+        out: Dict[CaptureKey, Positions] = {}
+        for a, b, steps in self._filed(prompts, p, key, keys):
+            parts = _split(steps, need)
+            if len(parts) == 1:
+                out.update(self.store.blank(parts[0][0], keys[a:b], need))
+                continue
+            items: Dict[CaptureKey, List[int]] = {}
+            for label, sub, _ in parts:
+                for ck, lacking in self.store.blank(label, keys[a:b], sub).items():
+                    items.setdefault(ck, []).extend(_items(lacking))
+            same: Dict[tuple, Positions] = {}            # layers that lack the same are read together
+            for ck, lacking in items.items():
+                k = tuple(sorted(lacking))
+                if k not in same:
+                    same[k] = _positions(list(k))
+                out[ck] = same[k]
         return out
 
-    # -- blank, fill, read -----------------------------------------------------------------
-    def blank(self, prompts: Dict[str, Prompt], p: Prompt, key: StateKey, ck: CaptureKey,
-              need: Positions) -> Optional[Positions]:
-        """The positions of ``need`` (bounded) whose entries are not kept; None
-        when all are."""
-        if need.items is None:                           # a range (a list is never empty)
-            lo, hi = need.start, need.stop - 1
-            if hi < lo:
-                return None
-        else:
-            lo, hi = need.first, need.last
-        label = self.label(prompts, p, key, ck, lo, hi)
-        if label is not None:
-            return self.store.blank(label, ck, need)
-        items: List[int] = []
-        for label, sub, _ in self.parts(prompts, p, key, ck, need):
-            lacking = self.store.blank(label, ck, sub)
-            if lacking is not None:
-                items.extend(_items(lacking))
-        return _positions(sorted(items))
-
-    def fill(self, prompts: Dict[str, Prompt], p: Prompt, key: StateKey, ck: CaptureKey,
+    def fill(self, prompts: Dict[str, Prompt], p: Prompt, key: StateKey, keys: Sequence[CaptureKey],
              positions: torch.Tensor, rows: torch.Tensor) -> None:
-        """Keep the entries a run returned: ``rows`` at ascending ``positions``."""
+        """Keep the entries a run returned: (layers, tokens, width) ``rows``, at
+        ascending ``positions``."""
         n = positions.numel()
         if n == 0:
             return
-        lo, hi = (int(positions[0]), int(positions[-1])) if key[2] is not None or key[1] else (0, 0)
-        label = self.label(prompts, p, key, ck, lo, hi)
-        if label is not None:
-            self.store.fill(label, ck, positions, rows)
-            return
-        parts = self.parts(prompts, p, key, ck, Positions.range(lo, hi + 1))
-        cuts = torch.searchsorted(positions, torch.tensor([sub.start for _, sub, _ in parts])).tolist()
-        for (label, _, _), a, b in zip(parts, cuts, [*cuts[1:], n]):
-            if a < b:                                    # its own memory: it is dropped on its own
-                self.store.fill(label, ck, positions[a:b].clone(), rows[a:b].clone())
+        tokens = Positions.range(int(positions[0]), int(positions[-1]) + 1)
+        for a, b, steps in self._filed(prompts, p, key, keys):
+            parts = _split(steps, tokens)
+            cuts = [0] if len(parts) == 1 else torch.searchsorted(
+                positions, torch.tensor([sub.start for _, sub, _ in parts])).tolist()
+            for (label, _, _), c, d in zip(parts, cuts, [*cuts[1:], n]):
+                if b - a == len(keys) and d - c == n:
+                    self.store.fill(label, keys, positions, rows)
+                else:                                    # its own memory: it is dropped on its own
+                    self.store.fill(label, keys[a:b], positions[c:d].clone(), rows[a:b, c:d].clone())
 
-    def read(self, prompts: Dict[str, Prompt], p: Prompt, key: StateKey, ck: CaptureKey,
-             pos: Positions, what: str) -> torch.Tensor:
-        """The entries at ``pos`` (bounded), one row each, in ``pos``'s order."""
+    def read(self, prompts: Dict[str, Prompt], p: Prompt, key: StateKey, keys: Sequence[CaptureKey],
+             pos: Positions, what) -> torch.Tensor:
+        """The entries at ``pos`` (bounded), in ``pos``'s order: (layers, tokens,
+        width); to look at, not to change (``Store.read``). ``what``: what they
+        are called in an error."""
         if pos.count == 0:
-            return _empty(self.spec, ck, None).rows
-        label = self.label(prompts, p, key, ck, pos.first, pos.last)
-        if label is not None:
-            return self.store.read(label, ck, pos, what)
-        parts = self.parts(prompts, p, key, ck, pos)
-        got = [self.store.read(label, ck, sub, what) for label, sub, _ in parts]
-        dtype = functools.reduce(torch.promote_types, [g.dtype for g in got])
-        if parts[0][2] is None:                          # a range: its parts are in order
-            return torch.cat([g.to(dtype) for g in got])
-        out = got[0].new_empty((pos.count, *got[0].shape[1:]), dtype=dtype)
-        for (_, _, places), g in zip(parts, got):
-            out[torch.tensor(places)] = g.to(dtype)
+            return _empty(self.spec, keys[0], None).rows.expand(len(keys), 0, -1)
+        got = [(a, b, sub.count, places, self.store.read(label, keys[a:b], sub, what))
+               for a, b, steps in self._filed(prompts, p, key, keys) for label, sub, places in _split(steps, pos)]
+        if len(got) == 1:
+            return got[0][4]
+        dtype = functools.reduce(torch.promote_types, [rows.dtype for *_, rows in got])
+        out = torch.empty((len(keys), pos.count, got[0][4].shape[2]), dtype=dtype, device=got[0][4].device)
+        layer = done = 0
+        for a, b, n, places, rows in got:
+            if a != layer:
+                layer, done = a, 0
+            if places is None:                           # a range: its parts are in order
+                out[a:b, done:done + n] = rows
+                done += n
+            else:
+                out[a:b, torch.tensor(places)] = rows.to(dtype)
         return out
+
+
+def _split(steps: Steps, pos: Positions) -> List[Tuple[Label, Positions, Optional[List[int]]]]:
+    """``pos`` (bounded, not empty) by what its tokens are filed under: ``[(label,
+    positions, their places in pos)]``, the places None for a range, whose parts
+    are ranges in order. As a rule it is one: no edit reaches the layer, or the
+    tokens are all between two edits' first tokens."""
+    lo, hi = pos.first, pos.last
+    i = len(steps) - 1
+    while steps[i][0] > lo:                              # the step ``lo`` is in (they are few)
+        i -= 1
+    if i + 1 == len(steps) or steps[i + 1][0] > hi:
+        return [(steps[i][1], pos, None)]
+    if not pos.is_explicit:
+        ends = [t for t, _ in steps[i + 1:]] + [FAR]
+        return [(label, Positions.range(max(lo, t), min(hi + 1, end)), None)
+                for (t, label), end in zip(steps[i:], ends) if t <= hi]
+    starts = [t for t, _ in steps]
+    buckets: Dict[int, Tuple[List[int], List[int]]] = {}
+    for j, t in enumerate(pos.items.tolist()):
+        items, places = buckets.setdefault(bisect_right(starts, t) - 1, ([], []))
+        items.append(t)
+        places.append(j)
+    return [(steps[i][1], Positions.list(items), places) for i, (items, places) in sorted(buckets.items())]
